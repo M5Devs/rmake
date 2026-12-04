@@ -1,0 +1,4 @@
+/target
+build.ninja
+.ninja_log
+examples/hello/hello

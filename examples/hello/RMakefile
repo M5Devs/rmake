@@ -1,0 +1,2 @@
+project(hello EDITION 2021)
+add_rust_executable(hello SOURCES src/main.rs)
