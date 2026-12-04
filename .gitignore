@@ -2,3 +2,5 @@
 build.ninja
 .ninja_log
 examples/hello/hello
+examples/multi_target/calc
+examples/multi_target/libmath_lib.rlib

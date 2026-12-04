@@ -1,23 +1,43 @@
 use anyhow::{bail, Result};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::parser;
 
 const DEFAULT_EDITION: &str = "2021";
 
-/// Run `rustc --emit=metadata` on every source of every target to catch
-/// syntax and type errors instantly, before invoking ninja.
+/// Rustc flags for the debug profile.
+const DEBUG_FLAGS: &str = "-C opt-level=0 -C debuginfo=2";
+
+/// Rustc flags for the release profile.
+const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0";
+
+/// The kind of a compilation target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    Library,
+    Executable,
+}
+
+/// Run `rustc --emit=metadata` on every target to catch syntax and type
+/// errors instantly, before invoking ninja.
 ///
-/// Metadata is emitted into a short-lived temporary directory so nothing
-/// is left behind in the project.
-pub fn preflight(rmakefile: &parser::RMakefile) -> Result<()> {
+/// Targets are compiled in dependency order (libraries before the executables
+/// that link them) so that `--extern` references resolve against freshly built
+/// crate metadata. Metadata is emitted into a short-lived temporary directory.
+pub fn preflight(rmakefile: &parser::RMakefile, release: bool) -> Result<()> {
     let edition = rmakefile
         .project
         .as_ref()
         .map(|project| project.edition.as_str())
         .unwrap_or(DEFAULT_EDITION);
+    let profile_flags = if release {
+        RELEASE_FLAGS
+    } else {
+        DEBUG_FLAGS
+    };
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "rmake-preflight-{}",
@@ -25,11 +45,96 @@ pub fn preflight(rmakefile: &parser::RMakefile) -> Result<()> {
     ));
     fs::create_dir_all(&tmp_dir)?;
 
-    let result = (|| -> Result<()> {
-        for executable in &rmakefile.executables {
-            for source in &executable.sources {
-                run_metadata_check(edition, source, &tmp_dir)?;
+    // Collect every target (libraries and executables).
+    let mut targets: Vec<(String, TargetKind, Vec<String>)> = Vec::new();
+    let mut name_to_idx: HashMap<&str, usize> = HashMap::new();
+    for lib in &rmakefile.libraries {
+        let idx = targets.len();
+        name_to_idx.insert(lib.name.as_str(), idx);
+        targets.push((lib.name.clone(), TargetKind::Library, lib.sources.clone()));
+    }
+    for exe in &rmakefile.executables {
+        let idx = targets.len();
+        name_to_idx.insert(exe.name.as_str(), idx);
+        targets.push((exe.name.clone(), TargetKind::Executable, exe.sources.clone()));
+    }
+
+    // Merge link dependencies per target.
+    let mut link_deps: HashMap<String, Vec<String>> = HashMap::new();
+    for link in &rmakefile.links {
+        link_deps
+            .entry(link.target.clone())
+            .or_default()
+            .extend(link.dependencies.iter().cloned());
+    }
+    for deps in link_deps.values_mut() {
+        deps.sort();
+        deps.dedup();
+    }
+
+    // Dependency graph: edge dep -> target (dep must be compiled first).
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut indegree: Vec<usize> = vec![0; targets.len()];
+    for link in &rmakefile.links {
+        let t_idx = *name_to_idx.get(link.target.as_str()).expect("validated by parser");
+        let mut seen = HashSet::new();
+        for dep in &link.dependencies {
+            let d_idx = *name_to_idx.get(dep.as_str()).expect("validated by parser");
+            if seen.insert(d_idx) {
+                dependents.entry(d_idx).or_default().push(t_idx);
+                indegree[t_idx] += 1;
             }
+        }
+    }
+
+    // Topological sort (Kahn's algorithm).
+    let mut queue: VecDeque<usize> = (0..targets.len())
+        .filter(|&i| indegree[i] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(targets.len());
+    while let Some(idx) = queue.pop_front() {
+        order.push(idx);
+        if let Some(dependents_list) = dependents.get(&idx) {
+            for &dep_idx in dependents_list {
+                indegree[dep_idx] -= 1;
+                if indegree[dep_idx] == 0 {
+                    queue.push_back(dep_idx);
+                }
+            }
+        }
+    }
+    if order.len() != targets.len() {
+        bail!("circular dependency detected among targets");
+    }
+
+    let result = (|| -> Result<()> {
+        for &idx in &order {
+            let (name, kind, sources) = &targets[idx];
+            let deps = link_deps
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+            let extern_args: Vec<String> = deps
+                .iter()
+                .map(|dep| {
+                    let dep_kind = targets[*name_to_idx.get(dep.as_str()).expect("validated")]
+                        .1;
+                    format!(
+                        "{}={}",
+                        dep,
+                        metadata_path(&tmp_dir, dep, dep_kind).display()
+                    )
+                })
+                .collect();
+            run_metadata_check(
+                edition,
+                profile_flags,
+                sources,
+                *kind,
+                name,
+                &extern_args,
+                &tmp_dir,
+            )?;
         }
         Ok(())
     })();
@@ -38,20 +143,49 @@ pub fn preflight(rmakefile: &parser::RMakefile) -> Result<()> {
     result
 }
 
-fn run_metadata_check(edition: &str, source: &str, out_dir: &Path) -> Result<()> {
-    let path = Path::new(source);
-    if !path.exists() {
-        bail!("source file '{source}' does not exist");
+/// Filesystem path where a target's metadata is emitted during preflight.
+fn metadata_path(out_dir: &Path, name: &str, kind: TargetKind) -> PathBuf {
+    match kind {
+        TargetKind::Library => out_dir.join(format!("lib{}.rmeta", name)),
+        TargetKind::Executable => out_dir.join(name),
+    }
+}
+
+/// Compile a single target's sources to metadata only.
+fn run_metadata_check(
+    edition: &str,
+    profile_flags: &str,
+    sources: &[String],
+    kind: TargetKind,
+    crate_name: &str,
+    extern_args: &[String],
+    out_dir: &Path,
+) -> Result<()> {
+    for source in sources {
+        if !Path::new(source).exists() {
+            bail!("source file '{source}' does not exist");
+        }
     }
 
     let mut command = Command::new("rustc");
-    command
-        .arg("--edition")
-        .arg(edition)
-        .arg("--emit=metadata")
-        .arg("--out-dir")
-        .arg(out_dir)
-        .arg(source);
+    command.arg("--edition").arg(edition);
+    for flag in profile_flags.split_whitespace() {
+        command.arg(flag);
+    }
+    command.arg("--emit=metadata").arg("--out-dir").arg(out_dir);
+    command.arg("--crate-name").arg(crate_name);
+    if matches!(kind, TargetKind::Library) {
+        command.arg("--crate-type").arg("rlib");
+    }
+    for arg in extern_args {
+        command.arg("--extern").arg(arg);
+    }
+    if !extern_args.is_empty() {
+        command.arg("-L").arg(out_dir);
+    }
+    for source in sources {
+        command.arg(source);
+    }
 
     let output = command
         .output()
@@ -59,7 +193,11 @@ fn run_metadata_check(edition: &str, source: &str, out_dir: &Path) -> Result<()>
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("preflight check failed for '{source}':\n{stderr}");
+        bail!(
+            "preflight check failed for '{}':\n{}",
+            sources.join(", "),
+            stderr
+        );
     }
     Ok(())
 }
@@ -72,4 +210,46 @@ mod tests {
     fn default_edition_is_2021() {
         assert_eq!(DEFAULT_EDITION, "2021");
     }
+    #[test]
+    fn preflight_multi_target_succeeds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rmake-preflight-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let math = tmp.join("math.rs");
+        let main = tmp.join("main.rs");
+        fs::write(
+            &math,
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        fs::write(
+            &main,
+            "use math_lib::add;\nfn main() { println!(\"{}\", add(2, 3)); }\n",
+        )
+        .unwrap();
+
+        let makefile = crate::parser::RMakefile {
+            project: Some(crate::parser::Project {
+                name: "t".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "calc".into(),
+                sources: vec![main.to_str().unwrap().to_string()],
+            }],
+            libraries: vec![crate::parser::RustLibrary {
+                name: "math_lib".into(),
+                sources: vec![math.to_str().unwrap().to_string()],
+            }],
+            links: vec![crate::parser::LinkCrates {
+                target: "calc".into(),
+                dependencies: vec!["math_lib".into()],
+            }],
+        };
+        assert!(preflight(&makefile, false).is_ok());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
 }

@@ -1,0 +1,4 @@
+project(calc_app EDITION 2021)
+add_rust_library(math_lib SOURCES src/math.rs)
+add_rust_executable(calc SOURCES src/main.rs)
+target_link_crates(calc PRIVATE math_lib)

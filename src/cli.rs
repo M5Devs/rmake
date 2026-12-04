@@ -23,11 +23,17 @@ pub enum Commands {
     Build {
         #[arg(short = 'f', long = "file", default_value = DEFAULT_MAKEFILE)]
         file: String,
+        /// Build in release mode (optimized).
+        #[arg(long = "release")]
+        release: bool,
     },
     /// Parse the RMakefile and run preflight checks without invoking ninja.
     Check {
         #[arg(short = 'f', long = "file", default_value = DEFAULT_MAKEFILE)]
         file: String,
+        /// Check using the release profile settings.
+        #[arg(long = "release")]
+        release: bool,
     },
 }
 
@@ -35,24 +41,25 @@ pub fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Commands::Build {
         file: DEFAULT_MAKEFILE.to_string(),
+        release: false,
     }) {
-        Commands::Build { file } => run_build(&file),
-        Commands::Check { file } => run_check(&file),
+        Commands::Build { file, release } => run_build(&file, release),
+        Commands::Check { file, release } => run_check(&file, release),
     }
 }
 
-fn run_build(file: &str) -> Result<()> {
+fn run_build(file: &str, release: bool) -> Result<()> {
     let content = std::fs::read_to_string(file)?;
     let rmakefile = parser::parse(&content)?;
-    preflight::preflight(&rmakefile)?;
-    let ninja = generator::generate(&rmakefile)?;
+    preflight::preflight(&rmakefile, release)?;
+    let ninja = generator::generate(&rmakefile, release)?;
     std::fs::write(NINJA_FILE, ninja)?;
     executor::execute(NINJA_FILE)
 }
 
-fn run_check(file: &str) -> Result<()> {
+fn run_check(file: &str, release: bool) -> Result<()> {
     let content = std::fs::read_to_string(file)?;
     let rmakefile = parser::parse(&content)?;
-    preflight::preflight(&rmakefile)?;
+    preflight::preflight(&rmakefile, release)?;
     Ok(())
 }
