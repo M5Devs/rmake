@@ -80,11 +80,15 @@ pub fn generate(
         let mut flags: Vec<String> = vec![
             format!("--edition {}", edition),
             profile_flags.to_string(),
-            "--crate-type rlib".to_string(),
+            format!("--crate-type {}", library.crate_type),
             format!("--crate-name {}", library.name),
             extern_flags,
             lib_path_flag,
         ];
+        // Proc-macro crates need the `proc_macro` compiler plugin available.
+        if library.crate_type == "proc-macro" {
+            flags.push("--extern proc_macro".to_string());
+        }
         flags.extend(compile_options_for(&library.name, rmakefile));
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
@@ -218,6 +222,7 @@ mod tests {
             links: vec![],
             compile_options: vec![],
             target_linkers: vec![],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("rule rustc"));
@@ -243,6 +248,7 @@ mod tests {
             links: vec![],
             compile_options: vec![],
             target_linkers: vec![],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, true, None).unwrap();
         assert!(ninja.contains(
@@ -261,10 +267,12 @@ mod tests {
             libraries: vec![crate::parser::RustLibrary {
                 name: "math_lib".into(),
                 sources: vec!["src/math.rs".into()],
+                crate_type: "rlib".to_string(),
             }],
             links: vec![],
             compile_options: vec![],
             target_linkers: vec![],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
@@ -286,6 +294,7 @@ mod tests {
             libraries: vec![crate::parser::RustLibrary {
                 name: "math_lib".into(),
                 sources: vec!["src/math.rs".into()],
+                crate_type: "rlib".to_string(),
             }],
             links: vec![crate::parser::LinkCrates {
                 target: "calc".into(),
@@ -293,6 +302,7 @@ mod tests {
             }],
             compile_options: vec![],
             target_linkers: vec![],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
@@ -315,10 +325,12 @@ mod tests {
                 crate::parser::RustLibrary {
                     name: "lib_a".into(),
                     sources: vec!["src/a.rs".into()],
+                    crate_type: "rlib".to_string(),
                 },
                 crate::parser::RustLibrary {
                     name: "lib_b".into(),
                     sources: vec!["src/b.rs".into()],
+                    crate_type: "rlib".to_string(),
                 },
             ],
             links: vec![crate::parser::LinkCrates {
@@ -327,6 +339,7 @@ mod tests {
             }],
             compile_options: vec![],
             target_linkers: vec![],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build liblib_a.rlib: rustc src/a.rs"));
@@ -345,6 +358,7 @@ mod tests {
             libraries: vec![crate::parser::RustLibrary {
                 name: "my_utils".into(),
                 sources: vec!["src/my_utils.rs".into()],
+                crate_type: "rlib".to_string(),
             }],
             links: vec![],
             compile_options: vec![crate::parser::CompileOptions {
@@ -352,6 +366,7 @@ mod tests {
                 flags: vec!["-A".into(), "dead_code".into()],
             }],
             target_linkers: vec![],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build libmy_utils.rlib: rustc src/my_utils.rs"));
@@ -378,6 +393,7 @@ mod tests {
                 flags: vec!["-W".into(), "unused".into()],
             }],
             target_linkers: vec![],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build app: rustc src/main.rs"));
@@ -402,6 +418,7 @@ mod tests {
                 target: "app".into(),
                 linker: "mold".into(),
             }],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build app: rustc src/main.rs"));
@@ -423,6 +440,7 @@ mod tests {
             links: vec![],
             compile_options: vec![],
             target_linkers: vec![],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, Some("lld")).unwrap();
         assert!(ninja.contains("-C linker=lld"));
@@ -446,6 +464,7 @@ mod tests {
                 target: "app".into(),
                 linker: "mold".into(),
             }],
+            fetches: vec![],
         };
         let ninja = generate(&makefile, false, Some("lld")).unwrap();
         assert!(ninja.contains("-C linker=mold"));

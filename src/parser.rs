@@ -18,11 +18,13 @@ pub struct RustExecutable {
 
 /// A single `add_rust_library(<name> SOURCES <files...>)` target.
 ///
-/// Libraries are compiled as `rlib` crate types by default.
+/// Libraries are compiled as `rlib` crate types by default, or as
+/// `proc-macro` when `crate_type` is set accordingly.
 #[derive(Debug, Clone)]
 pub struct RustLibrary {
     pub name: String,
     pub sources: Vec<String>,
+    pub crate_type: String,
 }
 
 /// A single `target_link_crates(<target> PRIVATE <dep1> <dep2> ...)` declaration.
@@ -52,6 +54,16 @@ pub struct TargetLinker {
     pub linker: String,
 }
 
+/// A single `fetch_crate(<name> VERSION <version>)` declaration.
+///
+/// Fetches a crate from crates.io and makes it available as a library target
+/// that other targets can link to via `target_link_crates`.
+#[derive(Debug, Clone)]
+pub struct FetchCrate {
+    pub name: String,
+    pub version: String,
+}
+
 /// The top-level structure of an RMakefile.
 #[derive(Debug, Clone, Default)]
 pub struct RMakefile {
@@ -61,6 +73,7 @@ pub struct RMakefile {
     pub links: Vec<LinkCrates>,
     pub compile_options: Vec<CompileOptions>,
     pub target_linkers: Vec<TargetLinker>,
+    pub fetches: Vec<FetchCrate>,
 }
 
 /// Parse the full contents of an RMakefile into an [`RMakefile`].
@@ -72,6 +85,11 @@ pub struct RMakefile {
 /// - `target_link_crates(<target> PRIVATE <dep1> <dep2> ...)`
 /// - `target_compile_options(<target> PRIVATE <flags...>)`
 /// - `set_target_linker(<target> <linker_name>)`
+/// - `fetch_crate(<name> VERSION <version>)`
+///
+/// Note: cross-reference validation (e.g. ensuring `target_link_crates`
+/// targets exist) is NOT performed here. Call [`validate_references`]
+/// after all targets (including fetched crates) have been registered.
 pub fn parse(content: &str) -> Result<RMakefile> {
     let mut makefile = RMakefile::default();
     for (lineno, raw_line) in content.lines().enumerate() {
@@ -106,10 +124,12 @@ pub fn parse(content: &str) -> Result<RMakefile> {
                     .target_linkers
                     .push(parse_target_linker(args, lineno + 1)?);
             }
+            "fetch_crate" => {
+                makefile.fetches.push(parse_fetch_crate(args, lineno + 1)?);
+            }
             unknown => bail!("unknown directive '{unknown}' at line {}", lineno + 1),
         }
     }
-    validate_references(&makefile)?;
     Ok(makefile)
 }
 
@@ -194,6 +214,7 @@ fn parse_library(args: &str, lineno: usize) -> Result<RustLibrary> {
     Ok(RustLibrary {
         name: tokens[0].to_string(),
         sources,
+        crate_type: "rlib".to_string(),
     })
 }
 
@@ -256,13 +277,35 @@ fn parse_target_linker(args: &str, lineno: usize) -> Result<TargetLinker> {
     })
 }
 
+/// Parse the arguments of a `fetch_crate(...)` directive.
+fn parse_fetch_crate(args: &str, lineno: usize) -> Result<FetchCrate> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() != 3 || tokens[1] != "VERSION" {
+        bail!(
+            "expected '<name> VERSION <version>' at line {lineno}"
+        );
+    }
+    Ok(FetchCrate {
+        name: tokens[0].to_string(),
+        version: tokens[2].to_string(),
+    })
+}
+
 /// Ensure every link target and dependency refers to a declared target.
-fn validate_references(makefile: &RMakefile) -> Result<()> {
+///
+/// `extra_targets` are additional valid target names (e.g. fetched crates or
+/// pre-built external crates) that are not yet in the makefile's declared
+/// lists. Dependencies in `target_link_crates` may reference external crates
+/// that are not declared as targets (e.g. pre-built `.rlib` files); only the
+/// link `target` itself must be a declared target.
+pub fn validate_references(makefile: &RMakefile, extra_targets: &[&str]) -> Result<()> {
     let targets: HashSet<&str> = makefile
         .executables
         .iter()
         .map(|e| e.name.as_str())
         .chain(makefile.libraries.iter().map(|l| l.name.as_str()))
+        .chain(makefile.fetches.iter().map(|f| f.name.as_str()))
+        .chain(extra_targets.iter().copied())
         .collect();
     for link in &makefile.links {
         if !targets.contains(link.target.as_str()) {
@@ -271,14 +314,8 @@ fn validate_references(makefile: &RMakefile) -> Result<()> {
                 link.target
             );
         }
-        for dep in &link.dependencies {
-            if !targets.contains(dep.as_str()) {
-                bail!(
-                    "target_link_crates dependency '{}' is not a known target",
-                    dep
-                );
-            }
-        }
+        // Dependencies may be external crates (pre-built .rlib files) that
+        // are not declared as targets; they are resolved by --extern flags.
     }
     for options in &makefile.compile_options {
         if !targets.contains(options.target.as_str()) {
@@ -423,16 +460,26 @@ target_link_crates(calc PRIVATE b)
 
     #[test]
     fn parse_link_crates_unknown_target_fails() {
-        assert!(parse("target_link_crates(missing PRIVATE math_lib)\n").is_err());
+        let makefile = parse("target_link_crates(missing PRIVATE math_lib)\n").unwrap();
+        assert!(validate_references(&makefile, &[]).is_err());
     }
 
     #[test]
-    fn parse_link_crates_unknown_dep_fails() {
+    fn parse_link_crates_unknown_dep_ok() {
+        // Unknown deps are allowed (may be external pre-built crates).
         let content = "\
 add_rust_executable(calc SOURCES src/main.rs)
 target_link_crates(calc PRIVATE math_lib)
 ";
-        assert!(parse(content).is_err());
+        let makefile = parse(content).unwrap();
+        assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_link_crates_unknown_target_still_fails() {
+        // Unknown link target still fails.
+        let makefile = parse("target_link_crates(missing PRIVATE math_lib)\n").unwrap();
+        assert!(validate_references(&makefile, &[]).is_err());
     }
 
     #[test]
@@ -492,7 +539,8 @@ target_compile_options(app PRIVATE -C opt-level=3)
 
     #[test]
     fn parse_compile_options_unknown_target_fails() {
-        assert!(parse("target_compile_options(missing PRIVATE -A dead_code)\n").is_err());
+        let makefile = parse("target_compile_options(missing PRIVATE -A dead_code)\n").unwrap();
+        assert!(validate_references(&makefile, &[]).is_err());
     }
 
     #[test]
@@ -519,12 +567,60 @@ set_target_linker(app lld)
 
     #[test]
     fn parse_set_target_linker_unknown_target_fails() {
-        assert!(parse("set_target_linker(missing mold)\n").is_err());
+        let makefile = parse("set_target_linker(missing mold)\n").unwrap();
+        assert!(validate_references(&makefile, &[]).is_err());
     }
 
     #[test]
     fn parse_set_target_linker_wrong_arg_count_fails() {
         assert!(parse("set_target_linker(app)\n").is_err());
         assert!(parse("set_target_linker(app mold extra)\n").is_err());
+    }
+
+    #[test]
+    fn parse_fetch_crate() {
+        let content = "fetch_crate(itoa VERSION 1.0.9)\n";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.fetches.len(), 1);
+        assert_eq!(makefile.fetches[0].name, "itoa");
+        assert_eq!(makefile.fetches[0].version, "1.0.9");
+    }
+
+    #[test]
+    fn parse_fetch_crate_missing_version_fails() {
+        assert!(parse("fetch_crate(itoa 1.0.9)\n").is_err());
+    }
+
+    #[test]
+    fn parse_fetch_crate_wrong_arg_count_fails() {
+        assert!(parse("fetch_crate(itoa)\n").is_err());
+        assert!(parse("fetch_crate(itoa VERSION)\n").is_err());
+        assert!(parse("fetch_crate(itoa VERSION 1.0.9 extra)\n").is_err());
+    }
+
+    #[test]
+    fn parse_fetch_crate_can_be_link_target() {
+        let content = "\
+fetch_crate(itoa VERSION 1.0.9)
+add_rust_executable(app SOURCES src/main.rs)
+target_link_crates(app PRIVATE itoa)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.fetches.len(), 1);
+        assert_eq!(makefile.links[0].dependencies, vec!["itoa"]);
+        // Validation passes because fetched crates count as valid targets.
+        assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_fetch_crate_unknown_link_dep_ok() {
+        // Unknown deps are allowed (may be external pre-built crates).
+        let content = "\
+fetch_crate(itoa VERSION 1.0.9)
+add_rust_executable(app SOURCES src/main.rs)
+target_link_crates(app PRIVATE nonexistent)
+";
+        let makefile = parse(content).unwrap();
+        assert!(validate_references(&makefile, &[]).is_ok());
     }
 }

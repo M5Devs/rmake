@@ -1,6 +1,7 @@
 mod cache;
 mod cli;
 mod executor;
+mod fetcher;
 mod generator;
 mod parser;
 mod preflight;

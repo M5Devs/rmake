@@ -1,0 +1,6 @@
+project(rmake EDITION 2021)
+
+add_rust_executable(rmake SOURCES src/main.rs)
+
+# Link external dependencies (pre-built rlibs copied from cargo's target dir).
+target_link_crates(rmake PRIVATE anyhow clap sha2)

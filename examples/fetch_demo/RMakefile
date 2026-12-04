@@ -1,0 +1,8 @@
+project(fetch_demo EDITION 2021)
+
+# Fetch a small, dependency-free crate from crates.io.
+fetch_crate(itoa VERSION 1.0.9)
+
+# Executable that uses the fetched crate.
+add_rust_executable(demo SOURCES src/main.rs)
+target_link_crates(demo PRIVATE itoa)

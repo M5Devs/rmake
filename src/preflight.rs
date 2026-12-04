@@ -30,10 +30,14 @@ enum TargetKind {
 ///
 /// `linker` is an optional CLI-supplied linker name, applied alongside any
 /// per-target linker from `set_target_linker`.
+/// `extern_libs` are pre-built external crates (name, path) made available
+/// via `--extern` flags during metadata checks.
 pub fn preflight(
     rmakefile: &parser::RMakefile,
     release: bool,
     linker: Option<&str>,
+    extern_libs: &[(String, std::path::PathBuf)],
+    extra_lib_dirs: &[std::path::PathBuf],
 ) -> Result<()> {
     let edition = rmakefile
         .project
@@ -53,17 +57,22 @@ pub fn preflight(
     fs::create_dir_all(&tmp_dir)?;
 
     // Collect every target (libraries and executables).
-    let mut targets: Vec<(String, TargetKind, Vec<String>)> = Vec::new();
+    let mut targets: Vec<(String, TargetKind, Vec<String>, String)> = Vec::new();
     let mut name_to_idx: HashMap<&str, usize> = HashMap::new();
     for lib in &rmakefile.libraries {
         let idx = targets.len();
         name_to_idx.insert(lib.name.as_str(), idx);
-        targets.push((lib.name.clone(), TargetKind::Library, lib.sources.clone()));
+        targets.push((
+            lib.name.clone(),
+            TargetKind::Library,
+            lib.sources.clone(),
+            lib.crate_type.clone(),
+        ));
     }
     for exe in &rmakefile.executables {
         let idx = targets.len();
         name_to_idx.insert(exe.name.as_str(), idx);
-        targets.push((exe.name.clone(), TargetKind::Executable, exe.sources.clone()));
+        targets.push((exe.name.clone(), TargetKind::Executable, exe.sources.clone(), String::new()));
     }
 
     // Merge link dependencies per target.
@@ -86,7 +95,11 @@ pub fn preflight(
         let t_idx = *name_to_idx.get(link.target.as_str()).expect("validated by parser");
         let mut seen = HashSet::new();
         for dep in &link.dependencies {
-            let d_idx = *name_to_idx.get(dep.as_str()).expect("validated by parser");
+            // External crates (pre-built .rlib files) are not in name_to_idx;
+            // they don't need to be built first, so skip them here.
+            let Some(&d_idx) = name_to_idx.get(dep.as_str()) else {
+                continue;
+            };
             if seen.insert(d_idx) {
                 dependents.entry(d_idx).or_default().push(t_idx);
                 indegree[t_idx] += 1;
@@ -116,23 +129,33 @@ pub fn preflight(
 
     let result = (|| -> Result<()> {
         for &idx in &order {
-            let (name, kind, sources) = &targets[idx];
+            let (name, kind, sources, crate_type) = &targets[idx];
             let deps = link_deps
                 .get(name)
                 .cloned()
                 .unwrap_or_default();
-            let extern_args: Vec<String> = deps
-                .iter()
-                .map(|dep| {
-                    let dep_kind = targets[*name_to_idx.get(dep.as_str()).expect("validated")]
-                        .1;
-                    format!(
+            let mut extern_args: Vec<String> = Vec::new();
+            for dep in &deps {
+                // Resolve --extern for declared library targets (metadata path)
+                // or external crates (rlib path from extern_libs).
+                if let Some(&d_idx) = name_to_idx.get(dep.as_str()) {
+                    let dep_kind = targets[d_idx].1;
+                    extern_args.push(format!(
                         "{}={}",
                         dep,
                         metadata_path(&tmp_dir, dep, dep_kind).display()
-                    )
-                })
-                .collect();
+                    ));
+                } else if extern_libs.iter().any(|(n, _)| n == dep) {
+                    extern_args.push(dep.clone());
+                }
+            }
+            // Add --extern flags for all external libs (even if not in deps,
+            // the target source may import them directly).
+            for (crate_name, _) in extern_libs {
+                if !extern_args.iter().any(|arg| arg == crate_name) {
+                    extern_args.push(crate_name.clone());
+                }
+            }
             let compile_options = rmakefile
                 .compile_options
                 .iter()
@@ -151,10 +174,12 @@ pub fn preflight(
                 sources,
                 *kind,
                 name,
+                crate_type,
                 &extern_args,
                 compile_options,
                 target_linker,
                 &tmp_dir,
+                extra_lib_dirs,
             )?;
         }
         Ok(())
@@ -179,10 +204,12 @@ fn run_metadata_check(
     sources: &[String],
     kind: TargetKind,
     crate_name: &str,
+    crate_type: &str,
     extern_args: &[String],
     compile_options: &[String],
     linker: Option<&str>,
     out_dir: &Path,
+    extra_lib_dirs: &[PathBuf],
 ) -> Result<()> {
     for source in sources {
         if !Path::new(source).exists() {
@@ -198,7 +225,10 @@ fn run_metadata_check(
     command.arg("--emit=metadata").arg("--out-dir").arg(out_dir);
     command.arg("--crate-name").arg(crate_name);
     if matches!(kind, TargetKind::Library) {
-        command.arg("--crate-type").arg("rlib");
+        command.arg("--crate-type").arg(crate_type);
+        if crate_type == "proc-macro" {
+            command.arg("--extern").arg("proc_macro");
+        }
     }
     for flag in compile_options {
         command.arg(flag);
@@ -211,6 +241,9 @@ fn run_metadata_check(
     }
     if !extern_args.is_empty() {
         command.arg("-L").arg(out_dir);
+    }
+    for lib_dir in extra_lib_dirs {
+        command.arg("-L").arg(lib_dir);
     }
     for source in sources {
         command.arg(source);
@@ -271,6 +304,7 @@ mod tests {
             libraries: vec![crate::parser::RustLibrary {
                 name: "math_lib".into(),
                 sources: vec![math.to_str().unwrap().to_string()],
+                crate_type: "rlib".to_string(),
             }],
             links: vec![crate::parser::LinkCrates {
                 target: "calc".into(),
@@ -278,8 +312,9 @@ mod tests {
             }],
             compile_options: vec![],
             target_linkers: vec![],
+            fetches: vec![],
         };
-        assert!(preflight(&makefile, false, None).is_ok());
+        assert!(preflight(&makefile, false, None, &[], &[]).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
 

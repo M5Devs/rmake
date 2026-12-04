@@ -5,16 +5,18 @@ use std::process::Command;
 
 use crate::cache;
 use crate::executor;
+use crate::fetcher;
 use crate::generator;
 use crate::parser;
 use crate::preflight;
+use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
 
 /// RMake: a fast, CMake-inspired build tool for Rust.
 #[derive(Parser, Debug)]
-#[command(name = "rmake", about, long_about = None)]
+#[command(name = "rmake", about = "RMake: a fast, CMake-inspired build tool for Rust.", long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -88,10 +90,59 @@ fn compile_options_for(target: &str, rmakefile: &parser::RMakefile) -> Vec<Strin
         .unwrap_or_default()
 }
 
+/// Discover pre-built external crates from `lib*.rlib` files in the current
+/// directory. Returns a list of (crate_name, path) pairs.
+fn discover_extern_libs() -> Vec<(String, PathBuf)> {
+    let mut libs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(".") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_stem().and_then(|n| n.to_str()) {
+                    if let Some(crate_name) = name.strip_prefix("lib") {
+                        let crate_name = crate_name.replace('-', "_");
+                        libs.push((crate_name, path));
+                    }
+                }
+            }
+        }
+    }
+    libs
+}
+
 fn run_build(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
     let content = std::fs::read_to_string(file)?;
-    let rmakefile = parser::parse(&content)?;
-    preflight::preflight(&rmakefile, release, linker)?;
+    let mut rmakefile = parser::parse(&content)?;
+
+    // Fetch any crates declared with fetch_crate() and register them as
+    // library targets so they can be linked via target_link_crates.
+    let fetcher = fetcher::Fetcher::new()?;
+    for fetch in &rmakefile.fetches {
+        let fetched = fetcher.fetch(&fetch.name, &fetch.version)?;
+        rmakefile.libraries.push(parser::RustLibrary {
+            name: fetched.crate_name.clone(),
+            sources: vec![fetched.lib_path.to_string_lossy().to_string()],
+            crate_type: if fetched.is_proc_macro {
+                "proc-macro".to_string()
+            } else {
+                "rlib".to_string()
+            },
+        });
+    }
+
+    // Validate cross-references now that fetched crates are known targets.
+    parser::validate_references(&rmakefile, &[])?;
+
+    // Discover pre-built external crates (lib*.rlib) for --extern flags.
+    let extern_libs = discover_extern_libs();
+
+    preflight::preflight(
+        &rmakefile,
+        release,
+        linker,
+        &extern_libs,
+        &[PathBuf::from(".")],
+    )?;
     maybe_log_linker_autodetection(linker);
 
     let cache = cache::Cache::new()?;
@@ -137,8 +188,34 @@ fn run_build(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
 
 fn run_check(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
     let content = std::fs::read_to_string(file)?;
-    let rmakefile = parser::parse(&content)?;
-    preflight::preflight(&rmakefile, release, linker)?;
+    let mut rmakefile = parser::parse(&content)?;
+
+    // Fetch crates so references to them resolve during preflight.
+    let fetcher = fetcher::Fetcher::new()?;
+    for fetch in &rmakefile.fetches {
+        let fetched = fetcher.fetch(&fetch.name, &fetch.version)?;
+        rmakefile.libraries.push(parser::RustLibrary {
+            name: fetched.crate_name.clone(),
+            sources: vec![fetched.lib_path.to_string_lossy().to_string()],
+            crate_type: if fetched.is_proc_macro {
+                "proc-macro".to_string()
+            } else {
+                "rlib".to_string()
+            },
+        });
+    }
+    parser::validate_references(&rmakefile, &[])?;
+
+    // Discover pre-built external crates (lib*.rlib) for --extern flags.
+    let extern_libs = discover_extern_libs();
+
+    preflight::preflight(
+        &rmakefile,
+        release,
+        linker,
+        &extern_libs,
+        &[PathBuf::from(".")],
+    )?;
     maybe_log_linker_autodetection(linker);
     Ok(())
 }
