@@ -7,6 +7,12 @@ use crate::parser::RMakefile;
 
 const RUSTC_RULE: &str = "rule rustc\n  command = rustc $rustc_flags -o $out $in\n  description = RUSTC $out\n";
 
+/// Flags appended to an executable's rustc invocation when a custom linker is
+/// in effect.
+fn linker_flag(linker: &str) -> String {
+    format!("-C linker={linker}")
+}
+
 const DEFAULT_EDITION: &str = "2021";
 
 /// Rustc flags for the debug profile.
@@ -26,7 +32,13 @@ const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0";
 /// to rustc so the crate resolves.
 ///
 /// `release` selects the optimization/profile flags.
-pub fn generate(rmakefile: &RMakefile, release: bool) -> Result<String> {
+/// `linker` is an optional CLI-supplied linker name applied to executables
+/// when no per-target linker is set via `set_target_linker`.
+pub fn generate(
+    rmakefile: &RMakefile,
+    release: bool,
+    linker: Option<&str>,
+) -> Result<String> {
     let mut out = String::new();
     out.push_str(RUSTC_RULE);
     out.push('\n');
@@ -65,7 +77,7 @@ pub fn generate(rmakefile: &RMakefile, release: bool) -> Result<String> {
         } else {
             "-L .".to_string()
         };
-        let flags: Vec<String> = vec![
+        let mut flags: Vec<String> = vec![
             format!("--edition {}", edition),
             profile_flags.to_string(),
             "--crate-type rlib".to_string(),
@@ -73,6 +85,7 @@ pub fn generate(rmakefile: &RMakefile, release: bool) -> Result<String> {
             extern_flags,
             lib_path_flag,
         ];
+        flags.extend(compile_options_for(&library.name, rmakefile));
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
@@ -99,12 +112,19 @@ pub fn generate(rmakefile: &RMakefile, release: bool) -> Result<String> {
         } else {
             "-L .".to_string()
         };
-        let flags: Vec<String> = vec![
+        let mut flags: Vec<String> = vec![
             format!("--edition {}", edition),
             profile_flags.to_string(),
             extern_flags,
             lib_path_flag,
         ];
+        // A per-target linker (set_target_linker) takes precedence over the
+        // CLI-supplied linker.
+        let effective_linker = target_linker(&executable.name, rmakefile).or(linker);
+        if let Some(linker_name) = effective_linker {
+            flags.push(linker_flag(linker_name));
+        }
+        flags.extend(compile_options_for(&executable.name, rmakefile));
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
@@ -125,6 +145,25 @@ pub fn generate(rmakefile: &RMakefile, release: bool) -> Result<String> {
     }
 
     Ok(out)
+}
+
+/// Compile flags declared for a target via `target_compile_options`.
+fn compile_options_for(target: &str, rmakefile: &RMakefile) -> Vec<String> {
+    rmakefile
+        .compile_options
+        .iter()
+        .find(|options| options.target == target)
+        .map(|options| options.flags.clone())
+        .unwrap_or_default()
+}
+
+/// Linker declared for a target via `set_target_linker`, if any.
+fn target_linker<'a>(target: &str, rmakefile: &'a RMakefile) -> Option<&'a str> {
+    rmakefile
+        .target_linkers
+        .iter()
+        .find(|linker| linker.target == target)
+        .map(|linker| linker.linker.as_str())
 }
 
 /// Flags that make each dependency crate available to rustc.
@@ -177,8 +216,10 @@ mod tests {
             }],
             libraries: vec![],
             links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![],
         };
-        let ninja = generate(&makefile, false).unwrap();
+        let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("rule rustc"));
         assert!(ninja.contains("build hello: rustc src/main.rs"));
         assert!(ninja.contains(
@@ -200,8 +241,10 @@ mod tests {
             }],
             libraries: vec![],
             links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![],
         };
-        let ninja = generate(&makefile, true).unwrap();
+        let ninja = generate(&makefile, true, None).unwrap();
         assert!(ninja.contains(
             "rustc_flags = --edition 2021 -C opt-level=3 -C debuginfo=0"
         ));
@@ -220,8 +263,10 @@ mod tests {
                 sources: vec!["src/math.rs".into()],
             }],
             links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![],
         };
-        let ninja = generate(&makefile, false).unwrap();
+        let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
         assert!(ninja.contains("--crate-type rlib"));
         assert!(ninja.contains("default libmath_lib.rlib"));
@@ -246,8 +291,10 @@ mod tests {
                 target: "calc".into(),
                 dependencies: vec!["math_lib".into()],
             }],
+            compile_options: vec![],
+            target_linkers: vec![],
         };
-        let ninja = generate(&makefile, false).unwrap();
+        let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
         // The executable depends on the library artifact (order-only).
         assert!(ninja.contains("build calc: rustc src/main.rs || libmath_lib.rlib"));
@@ -278,10 +325,130 @@ mod tests {
                 target: "lib_b".into(),
                 dependencies: vec!["lib_a".into()],
             }],
+            compile_options: vec![],
+            target_linkers: vec![],
         };
-        let ninja = generate(&makefile, false).unwrap();
+        let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build liblib_a.rlib: rustc src/a.rs"));
         assert!(ninja.contains("build liblib_b.rlib: rustc src/b.rs || liblib_a.rlib"));
         assert!(ninja.contains("--extern lib_a=liblib_a.rlib -L ."));
+    }
+
+    #[test]
+    fn generate_library_compile_options() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "calc".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![],
+            libraries: vec![crate::parser::RustLibrary {
+                name: "my_utils".into(),
+                sources: vec!["src/my_utils.rs".into()],
+            }],
+            links: vec![],
+            compile_options: vec![crate::parser::CompileOptions {
+                target: "my_utils".into(),
+                flags: vec!["-A".into(), "dead_code".into()],
+            }],
+            target_linkers: vec![],
+        };
+        let ninja = generate(&makefile, false, None).unwrap();
+        assert!(ninja.contains("build libmy_utils.rlib: rustc src/my_utils.rs"));
+        assert!(ninja.contains("--crate-type rlib"));
+        assert!(ninja.contains("-A dead_code"));
+        assert!(ninja.contains("default libmy_utils.rlib"));
+    }
+
+    #[test]
+    fn generate_executable_compile_options() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "calc_app".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "app".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![],
+            links: vec![],
+            compile_options: vec![crate::parser::CompileOptions {
+                target: "app".into(),
+                flags: vec!["-W".into(), "unused".into()],
+            }],
+            target_linkers: vec![],
+        };
+        let ninja = generate(&makefile, false, None).unwrap();
+        assert!(ninja.contains("build app: rustc src/main.rs"));
+        assert!(ninja.contains("-W unused"));
+    }
+
+    #[test]
+    fn generate_executable_custom_linker() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "calc_app".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "app".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![],
+            links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![crate::parser::TargetLinker {
+                target: "app".into(),
+                linker: "mold".into(),
+            }],
+        };
+        let ninja = generate(&makefile, false, None).unwrap();
+        assert!(ninja.contains("build app: rustc src/main.rs"));
+        assert!(ninja.contains("-C linker=mold"));
+    }
+
+    #[test]
+    fn generate_executable_cli_linker() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "calc_app".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "app".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![],
+            links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![],
+        };
+        let ninja = generate(&makefile, false, Some("lld")).unwrap();
+        assert!(ninja.contains("-C linker=lld"));
+    }
+
+    #[test]
+    fn generate_per_target_linker_overrides_cli_linker() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "calc_app".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "app".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![],
+            links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![crate::parser::TargetLinker {
+                target: "app".into(),
+                linker: "mold".into(),
+            }],
+        };
+        let ninja = generate(&makefile, false, Some("lld")).unwrap();
+        assert!(ninja.contains("-C linker=mold"));
+        assert!(!ninja.contains("-C linker=lld"));
     }
 }

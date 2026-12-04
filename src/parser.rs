@@ -32,6 +32,26 @@ pub struct LinkCrates {
     pub dependencies: Vec<String>,
 }
 
+/// A single `target_compile_options(<target> PRIVATE <flags...>)` declaration.
+///
+/// Flags are stored per target and forwarded verbatim to the `rustc`
+/// invocation for that target.
+#[derive(Debug, Clone, Default)]
+pub struct CompileOptions {
+    pub target: String,
+    pub flags: Vec<String>,
+}
+
+/// A single `set_target_linker(<target> <linker_name>)` declaration.
+///
+/// The linker is stored per target and applied to executable targets when
+/// invoking `rustc`.
+#[derive(Debug, Clone, Default)]
+pub struct TargetLinker {
+    pub target: String,
+    pub linker: String,
+}
+
 /// The top-level structure of an RMakefile.
 #[derive(Debug, Clone, Default)]
 pub struct RMakefile {
@@ -39,6 +59,8 @@ pub struct RMakefile {
     pub executables: Vec<RustExecutable>,
     pub libraries: Vec<RustLibrary>,
     pub links: Vec<LinkCrates>,
+    pub compile_options: Vec<CompileOptions>,
+    pub target_linkers: Vec<TargetLinker>,
 }
 
 /// Parse the full contents of an RMakefile into an [`RMakefile`].
@@ -48,6 +70,8 @@ pub struct RMakefile {
 /// - `add_rust_executable(<target_name> SOURCES <files...>)`
 /// - `add_rust_library(<target_name> SOURCES <files...>)`
 /// - `target_link_crates(<target> PRIVATE <dep1> <dep2> ...)`
+/// - `target_compile_options(<target> PRIVATE <flags...>)`
+/// - `set_target_linker(<target> <linker_name>)`
 pub fn parse(content: &str) -> Result<RMakefile> {
     let mut makefile = RMakefile::default();
     for (lineno, raw_line) in content.lines().enumerate() {
@@ -71,6 +95,16 @@ pub fn parse(content: &str) -> Result<RMakefile> {
             }
             "target_link_crates" => {
                 makefile.links.push(parse_link_crates(args, lineno + 1)?);
+            }
+            "target_compile_options" => {
+                makefile
+                    .compile_options
+                    .push(parse_compile_options(args, lineno + 1)?);
+            }
+            "set_target_linker" => {
+                makefile
+                    .target_linkers
+                    .push(parse_target_linker(args, lineno + 1)?);
             }
             unknown => bail!("unknown directive '{unknown}' at line {}", lineno + 1),
         }
@@ -184,6 +218,44 @@ fn parse_link_crates(args: &str, lineno: usize) -> Result<LinkCrates> {
     })
 }
 
+/// Parse the arguments of a `target_compile_options(...)` directive.
+fn parse_compile_options(args: &str, lineno: usize) -> Result<CompileOptions> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() < 3 || tokens[1] != "PRIVATE" {
+        bail!(
+            "expected '<target> PRIVATE <flags...>' at line {lineno}"
+        );
+    }
+    let flags: Vec<String> = tokens[2..]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    if flags.is_empty() {
+        bail!(
+            "no compile flags listed for target '{}' at line {lineno}",
+            tokens[0]
+        );
+    }
+    Ok(CompileOptions {
+        target: tokens[0].to_string(),
+        flags,
+    })
+}
+
+/// Parse the arguments of a `set_target_linker(...)` directive.
+fn parse_target_linker(args: &str, lineno: usize) -> Result<TargetLinker> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() != 2 {
+        bail!(
+            "expected '<target> <linker_name>' at line {lineno}"
+        );
+    }
+    Ok(TargetLinker {
+        target: tokens[0].to_string(),
+        linker: tokens[1].to_string(),
+    })
+}
+
 /// Ensure every link target and dependency refers to a declared target.
 fn validate_references(makefile: &RMakefile) -> Result<()> {
     let targets: HashSet<&str> = makefile
@@ -206,6 +278,22 @@ fn validate_references(makefile: &RMakefile) -> Result<()> {
                     dep
                 );
             }
+        }
+    }
+    for options in &makefile.compile_options {
+        if !targets.contains(options.target.as_str()) {
+            bail!(
+                "target_compile_options references unknown target '{}'",
+                options.target
+            );
+        }
+    }
+    for linker in &makefile.target_linkers {
+        if !targets.contains(linker.target.as_str()) {
+            bail!(
+                "set_target_linker references unknown target '{}'",
+                linker.target
+            );
         }
     }
     Ok(())
@@ -345,5 +433,98 @@ add_rust_executable(calc SOURCES src/main.rs)
 target_link_crates(calc PRIVATE math_lib)
 ";
         assert!(parse(content).is_err());
+    }
+
+    #[test]
+    fn parse_compile_options() {
+        let content = "\
+add_rust_library(my_utils SOURCES src/my_utils.rs)
+target_compile_options(my_utils PRIVATE -A dead_code)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.compile_options.len(), 1);
+        assert_eq!(makefile.compile_options[0].target, "my_utils");
+        assert_eq!(makefile.compile_options[0].flags, vec!["-A".to_string(), "dead_code".to_string()]);
+    }
+
+    #[test]
+    fn parse_compile_options_various_flags() {
+        let content = "\
+add_rust_library(my_utils SOURCES src/my_utils.rs)
+target_compile_options(my_utils PRIVATE -A dead_code -D warnings -W unused --cfg feature)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(
+            makefile.compile_options[0].flags,
+            vec![
+                "-A".to_string(),
+                "dead_code".to_string(),
+                "-D".to_string(),
+                "warnings".to_string(),
+                "-W".to_string(),
+                "unused".to_string(),
+                "--cfg".to_string(),
+                "feature".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_compile_options_on_executable() {
+        let content = "\
+add_rust_executable(app SOURCES src/main.rs)
+target_compile_options(app PRIVATE -C opt-level=3)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.compile_options[0].target, "app");
+        assert_eq!(makefile.compile_options[0].flags, vec!["-C".to_string(), "opt-level=3".to_string()]);
+    }
+
+    #[test]
+    fn parse_compile_options_missing_private_fails() {
+        assert!(parse("target_compile_options(calc -A dead_code)\n").is_err());
+    }
+
+    #[test]
+    fn parse_compile_options_no_flags_fails() {
+        assert!(parse("target_compile_options(calc PRIVATE)\n").is_err());
+    }
+
+    #[test]
+    fn parse_compile_options_unknown_target_fails() {
+        assert!(parse("target_compile_options(missing PRIVATE -A dead_code)\n").is_err());
+    }
+
+    #[test]
+    fn parse_set_target_linker() {
+        let content = "\
+add_rust_executable(app SOURCES src/main.rs)
+set_target_linker(app mold)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.target_linkers.len(), 1);
+        assert_eq!(makefile.target_linkers[0].target, "app");
+        assert_eq!(makefile.target_linkers[0].linker, "mold");
+    }
+
+    #[test]
+    fn parse_set_target_linker_lld() {
+        let content = "\
+add_rust_executable(app SOURCES src/main.rs)
+set_target_linker(app lld)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.target_linkers[0].linker, "lld");
+    }
+
+    #[test]
+    fn parse_set_target_linker_unknown_target_fails() {
+        assert!(parse("set_target_linker(missing mold)\n").is_err());
+    }
+
+    #[test]
+    fn parse_set_target_linker_wrong_arg_count_fails() {
+        assert!(parse("set_target_linker(app)\n").is_err());
+        assert!(parse("set_target_linker(app mold extra)\n").is_err());
     }
 }

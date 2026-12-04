@@ -1,0 +1,9 @@
+project(m3_features EDITION 2021)
+
+# Library with custom target compile options.
+add_rust_library(my_utils SOURCES src/my_utils.rs)
+target_compile_options(my_utils PRIVATE -A dead_code)
+
+# Executable linking against the library.
+add_rust_executable(app SOURCES src/main.rs)
+target_link_crates(app PRIVATE my_utils)

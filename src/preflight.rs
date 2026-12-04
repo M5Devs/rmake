@@ -27,7 +27,14 @@ enum TargetKind {
 /// Targets are compiled in dependency order (libraries before the executables
 /// that link them) so that `--extern` references resolve against freshly built
 /// crate metadata. Metadata is emitted into a short-lived temporary directory.
-pub fn preflight(rmakefile: &parser::RMakefile, release: bool) -> Result<()> {
+///
+/// `linker` is an optional CLI-supplied linker name, applied alongside any
+/// per-target linker from `set_target_linker`.
+pub fn preflight(
+    rmakefile: &parser::RMakefile,
+    release: bool,
+    linker: Option<&str>,
+) -> Result<()> {
     let edition = rmakefile
         .project
         .as_ref()
@@ -126,6 +133,18 @@ pub fn preflight(rmakefile: &parser::RMakefile, release: bool) -> Result<()> {
                     )
                 })
                 .collect();
+            let compile_options = rmakefile
+                .compile_options
+                .iter()
+                .find(|options| options.target == name.as_str())
+                .map(|options| options.flags.as_slice())
+                .unwrap_or(&[]);
+            let target_linker = rmakefile
+                .target_linkers
+                .iter()
+                .find(|linker| linker.target == name.as_str())
+                .map(|linker| linker.linker.as_str())
+                .or(linker);
             run_metadata_check(
                 edition,
                 profile_flags,
@@ -133,6 +152,8 @@ pub fn preflight(rmakefile: &parser::RMakefile, release: bool) -> Result<()> {
                 *kind,
                 name,
                 &extern_args,
+                compile_options,
+                target_linker,
                 &tmp_dir,
             )?;
         }
@@ -159,6 +180,8 @@ fn run_metadata_check(
     kind: TargetKind,
     crate_name: &str,
     extern_args: &[String],
+    compile_options: &[String],
+    linker: Option<&str>,
     out_dir: &Path,
 ) -> Result<()> {
     for source in sources {
@@ -176,6 +199,12 @@ fn run_metadata_check(
     command.arg("--crate-name").arg(crate_name);
     if matches!(kind, TargetKind::Library) {
         command.arg("--crate-type").arg("rlib");
+    }
+    for flag in compile_options {
+        command.arg(flag);
+    }
+    if let Some(linker_name) = linker {
+        command.arg("-C").arg(format!("linker={linker_name}"));
     }
     for arg in extern_args {
         command.arg("--extern").arg(arg);
@@ -247,8 +276,10 @@ mod tests {
                 target: "calc".into(),
                 dependencies: vec!["math_lib".into()],
             }],
+            compile_options: vec![],
+            target_linkers: vec![],
         };
-        assert!(preflight(&makefile, false).is_ok());
+        assert!(preflight(&makefile, false, None).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
 
