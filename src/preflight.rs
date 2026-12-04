@@ -313,6 +313,10 @@ mod tests {
             compile_options: vec![],
             target_linkers: vec![],
             fetches: vec![],
+            c_libraries: vec![],
+            cpp_libraries: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
         };
         assert!(preflight(&makefile, false, None, &[], &[]).is_ok());
         let _ = fs::remove_dir_all(&tmp);

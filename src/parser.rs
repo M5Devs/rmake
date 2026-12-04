@@ -64,16 +64,58 @@ pub struct FetchCrate {
     pub version: String,
 }
 
+/// A single `add_c_library(<name> SOURCES <files...>)` declaration.
+///
+/// C libraries are compiled with `gcc` and archived into `lib<name>.a`.
+#[derive(Debug, Clone)]
+pub struct CLibrary {
+    pub name: String,
+    pub sources: Vec<String>,
+}
+
+/// A single `add_cpp_library(<name> SOURCES <files...>)` declaration.
+///
+/// C++ libraries are compiled with `g++` and archived into `lib<name>.a`.
+#[derive(Debug, Clone)]
+pub struct CppLibrary {
+    pub name: String,
+    pub sources: Vec<String>,
+}
+
+/// A single `target_include_directories(<target> PRIVATE <dirs...>)` declaration.
+///
+/// Include directories are stored per target and forwarded as `-I<dir>`
+/// flags to the C/C++ compiler and as `-L`/`-l` linking hints to Rust.
+#[derive(Debug, Clone, Default)]
+pub struct IncludeDirectories {
+    pub target: String,
+    pub dirs: Vec<String>,
+}
+
+/// A single `target_link_system_libraries(<target> PRIVATE <libs...>)` declaration.
+///
+/// System libraries (e.g. `m`, `pthread`, `dl`) are stored per target and
+/// forwarded as `-l<lib>` flags to the linker.
+#[derive(Debug, Clone, Default)]
+pub struct SystemLibraries {
+    pub target: String,
+    pub libs: Vec<String>,
+}
+
 /// The top-level structure of an RMakefile.
 #[derive(Debug, Clone, Default)]
 pub struct RMakefile {
     pub project: Option<Project>,
     pub executables: Vec<RustExecutable>,
     pub libraries: Vec<RustLibrary>,
+    pub c_libraries: Vec<CLibrary>,
+    pub cpp_libraries: Vec<CppLibrary>,
     pub links: Vec<LinkCrates>,
     pub compile_options: Vec<CompileOptions>,
     pub target_linkers: Vec<TargetLinker>,
     pub fetches: Vec<FetchCrate>,
+    pub include_dirs: Vec<IncludeDirectories>,
+    pub system_libs: Vec<SystemLibraries>,
 }
 
 /// Parse the full contents of an RMakefile into an [`RMakefile`].
@@ -82,10 +124,14 @@ pub struct RMakefile {
 /// - `project(<name> EDITION <edition>)`
 /// - `add_rust_executable(<target_name> SOURCES <files...>)`
 /// - `add_rust_library(<target_name> SOURCES <files...>)`
+/// - `add_c_library(<target_name> SOURCES <files...>)`
+/// - `add_cpp_library(<target_name> SOURCES <files...>)`
 /// - `target_link_crates(<target> PRIVATE <dep1> <dep2> ...)`
 /// - `target_compile_options(<target> PRIVATE <flags...>)`
 /// - `set_target_linker(<target> <linker_name>)`
 /// - `fetch_crate(<name> VERSION <version>)`
+/// - `target_include_directories(<target> PRIVATE <dirs...>)`
+/// - `target_link_system_libraries(<target> PRIVATE <libs...>)`
 ///
 /// Note: cross-reference validation (e.g. ensuring `target_link_crates`
 /// targets exist) is NOT performed here. Call [`validate_references`]
@@ -111,6 +157,12 @@ pub fn parse(content: &str) -> Result<RMakefile> {
             "add_rust_library" => {
                 makefile.libraries.push(parse_library(args, lineno + 1)?);
             }
+            "add_c_library" => {
+                makefile.c_libraries.push(parse_c_library(args, lineno + 1)?);
+            }
+            "add_cpp_library" => {
+                makefile.cpp_libraries.push(parse_cpp_library(args, lineno + 1)?);
+            }
             "target_link_crates" => {
                 makefile.links.push(parse_link_crates(args, lineno + 1)?);
             }
@@ -126,6 +178,16 @@ pub fn parse(content: &str) -> Result<RMakefile> {
             }
             "fetch_crate" => {
                 makefile.fetches.push(parse_fetch_crate(args, lineno + 1)?);
+            }
+            "target_include_directories" => {
+                makefile
+                    .include_dirs
+                    .push(parse_include_directories(args, lineno + 1)?);
+            }
+            "target_link_system_libraries" => {
+                makefile
+                    .system_libs
+                    .push(parse_system_libraries(args, lineno + 1)?);
             }
             unknown => bail!("unknown directive '{unknown}' at line {}", lineno + 1),
         }
@@ -291,6 +353,100 @@ fn parse_fetch_crate(args: &str, lineno: usize) -> Result<FetchCrate> {
     })
 }
 
+/// Parse the arguments of an `add_c_library(...)` directive.
+fn parse_c_library(args: &str, lineno: usize) -> Result<CLibrary> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let sources_idx = tokens
+        .iter()
+        .position(|token| *token == "SOURCES")
+        .ok_or_else(|| anyhow::anyhow!("expected SOURCES in add_c_library at line {lineno}"))?;
+    if sources_idx != 1 {
+        bail!("expected '<name> SOURCES <files...>' at line {lineno}");
+    }
+    let sources: Vec<String> = tokens[sources_idx + 1..]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    if sources.is_empty() {
+        bail!("no sources listed for C library '{}' at line {lineno}", tokens[0]);
+    }
+    Ok(CLibrary {
+        name: tokens[0].to_string(),
+        sources,
+    })
+}
+
+/// Parse the arguments of an `add_cpp_library(...)` directive.
+fn parse_cpp_library(args: &str, lineno: usize) -> Result<CppLibrary> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let sources_idx = tokens
+        .iter()
+        .position(|token| *token == "SOURCES")
+        .ok_or_else(|| anyhow::anyhow!("expected SOURCES in add_cpp_library at line {lineno}"))?;
+    if sources_idx != 1 {
+        bail!("expected '<name> SOURCES <files...>' at line {lineno}");
+    }
+    let sources: Vec<String> = tokens[sources_idx + 1..]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    if sources.is_empty() {
+        bail!("no sources listed for C++ library '{}' at line {lineno}", tokens[0]);
+    }
+    Ok(CppLibrary {
+        name: tokens[0].to_string(),
+        sources,
+    })
+}
+
+/// Parse the arguments of a `target_include_directories(...)` directive.
+fn parse_include_directories(args: &str, lineno: usize) -> Result<IncludeDirectories> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() < 3 || tokens[1] != "PRIVATE" {
+        bail!(
+            "expected '<target> PRIVATE <dirs...>' at line {lineno}"
+        );
+    }
+    let dirs: Vec<String> = tokens[2..]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    if dirs.is_empty() {
+        bail!(
+            "no include directories listed for target '{}' at line {lineno}",
+            tokens[0]
+        );
+    }
+    Ok(IncludeDirectories {
+        target: tokens[0].to_string(),
+        dirs,
+    })
+}
+
+/// Parse the arguments of a `target_link_system_libraries(...)` directive.
+fn parse_system_libraries(args: &str, lineno: usize) -> Result<SystemLibraries> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() < 3 || tokens[1] != "PRIVATE" {
+        bail!(
+            "expected '<target> PRIVATE <libs...>' at line {lineno}"
+        );
+    }
+    let libs: Vec<String> = tokens[2..]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    if libs.is_empty() {
+        bail!(
+            "no system libraries listed for target '{}' at line {lineno}",
+            tokens[0]
+        );
+    }
+    Ok(SystemLibraries {
+        target: tokens[0].to_string(),
+        libs,
+    })
+}
+
 /// Ensure every link target and dependency refers to a declared target.
 ///
 /// `extra_targets` are additional valid target names (e.g. fetched crates or
@@ -304,6 +460,8 @@ pub fn validate_references(makefile: &RMakefile, extra_targets: &[&str]) -> Resu
         .iter()
         .map(|e| e.name.as_str())
         .chain(makefile.libraries.iter().map(|l| l.name.as_str()))
+        .chain(makefile.c_libraries.iter().map(|l| l.name.as_str()))
+        .chain(makefile.cpp_libraries.iter().map(|l| l.name.as_str()))
         .chain(makefile.fetches.iter().map(|f| f.name.as_str()))
         .chain(extra_targets.iter().copied())
         .collect();
@@ -330,6 +488,22 @@ pub fn validate_references(makefile: &RMakefile, extra_targets: &[&str]) -> Resu
             bail!(
                 "set_target_linker references unknown target '{}'",
                 linker.target
+            );
+        }
+    }
+    for inc in &makefile.include_dirs {
+        if !targets.contains(inc.target.as_str()) {
+            bail!(
+                "target_include_directories references unknown target '{}'",
+                inc.target
+            );
+        }
+    }
+    for sys in &makefile.system_libs {
+        if !targets.contains(sys.target.as_str()) {
+            bail!(
+                "target_link_system_libraries references unknown target '{}'",
+                sys.target
             );
         }
     }
@@ -621,6 +795,116 @@ add_rust_executable(app SOURCES src/main.rs)
 target_link_crates(app PRIVATE nonexistent)
 ";
         let makefile = parse(content).unwrap();
+        assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_c_library() {
+        let content = "add_c_library(c_math SOURCES c_src/math_utils.c)\n";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.c_libraries.len(), 1);
+        assert_eq!(makefile.c_libraries[0].name, "c_math");
+        assert_eq!(makefile.c_libraries[0].sources, vec!["c_src/math_utils.c"]);
+    }
+
+    #[test]
+    fn parse_c_library_multiple_sources() {
+        let content = "add_c_library(c_math SOURCES a.c b.c c.c)\n";
+        let makefile = parse(content).unwrap();
+        assert_eq!(
+            makefile.c_libraries[0].sources,
+            vec!["a.c", "b.c", "c.c"]
+        );
+    }
+
+    #[test]
+    fn parse_c_library_no_sources_fails() {
+        assert!(parse("add_c_library(c_math SOURCES)\n").is_err());
+    }
+
+    #[test]
+    fn parse_cpp_library() {
+        let content = "add_cpp_library(cpp_math SOURCES cpp_src/math_utils.cpp)\n";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.cpp_libraries.len(), 1);
+        assert_eq!(makefile.cpp_libraries[0].name, "cpp_math");
+        assert_eq!(makefile.cpp_libraries[0].sources, vec!["cpp_src/math_utils.cpp"]);
+    }
+
+    #[test]
+    fn parse_cpp_library_no_sources_fails() {
+        assert!(parse("add_cpp_library(cpp_math SOURCES)\n").is_err());
+    }
+
+    #[test]
+    fn parse_include_directories() {
+        let content = "\
+add_c_library(c_math SOURCES c_src/math_utils.c)
+target_include_directories(c_math PRIVATE include)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.include_dirs.len(), 1);
+        assert_eq!(makefile.include_dirs[0].target, "c_math");
+        assert_eq!(makefile.include_dirs[0].dirs, vec!["include"]);
+    }
+
+    #[test]
+    fn parse_include_directories_multiple() {
+        let content = "\
+add_c_library(c_math SOURCES c_src/math_utils.c)
+target_include_directories(c_math PRIVATE include src/third_party)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(
+            makefile.include_dirs[0].dirs,
+            vec!["include", "src/third_party"]
+        );
+    }
+
+    #[test]
+    fn parse_include_directories_no_dirs_fails() {
+        assert!(parse("target_include_directories(c_math PRIVATE)\n").is_err());
+    }
+
+    #[test]
+    fn parse_include_directories_unknown_target_fails() {
+        let makefile = parse("target_include_directories(missing PRIVATE include)\n").unwrap();
+        assert!(validate_references(&makefile, &[]).is_err());
+    }
+
+    #[test]
+    fn parse_system_libraries() {
+        let content = "\
+add_rust_executable(demo SOURCES src/main.rs)
+target_link_system_libraries(demo PRIVATE m pthread dl)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.system_libs.len(), 1);
+        assert_eq!(makefile.system_libs[0].target, "demo");
+        assert_eq!(makefile.system_libs[0].libs, vec!["m", "pthread", "dl"]);
+    }
+
+    #[test]
+    fn parse_system_libraries_no_libs_fails() {
+        assert!(parse("target_link_system_libraries(demo PRIVATE)\n").is_err());
+    }
+
+    #[test]
+    fn parse_system_libraries_unknown_target_fails() {
+        let makefile = parse("target_link_system_libraries(missing PRIVATE m)\n").unwrap();
+        assert!(validate_references(&makefile, &[]).is_err());
+    }
+
+    #[test]
+    fn parse_c_library_can_be_link_target() {
+        let content = "\
+add_c_library(c_math SOURCES c_src/math_utils.c)
+add_rust_executable(demo SOURCES src/main.rs)
+target_link_crates(demo PRIVATE c_math)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.c_libraries.len(), 1);
+        assert_eq!(makefile.links[0].dependencies, vec!["c_math"]);
         assert!(validate_references(&makefile, &[]).is_ok());
     }
 }

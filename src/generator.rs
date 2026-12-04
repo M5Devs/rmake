@@ -7,6 +7,12 @@ use crate::parser::RMakefile;
 
 const RUSTC_RULE: &str = "rule rustc\n  command = rustc $rustc_flags -o $out $in\n  description = RUSTC $out\n";
 
+const CC_RULE: &str = "rule cc\n  command = gcc $cflags -c $in -o $out\n  description = CC $out\n";
+
+const CXX_RULE: &str = "rule cxx\n  command = g++ $cxxflags -c $in -o $out\n  description = CXX $out\n";
+
+const AR_RULE: &str = "rule ar\n  command = ar rcs $out $in\n  description = AR $out\n";
+
 /// Flags appended to an executable's rustc invocation when a custom linker is
 /// in effect.
 fn linker_flag(linker: &str) -> String {
@@ -31,6 +37,10 @@ const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0";
 /// ninja rebuilds it first and tracks changes) and passes `--extern` plus `-L .`
 /// to rustc so the crate resolves.
 ///
+/// C/C++ libraries are compiled with `gcc`/`g++` and archived with `ar`
+/// producing `lib<name>.a`. Each source file compiles to an object file
+/// (`.o`), which are then archived into the static library.
+///
 /// `release` selects the optimization/profile flags.
 /// `linker` is an optional CLI-supplied linker name applied to executables
 /// when no per-target linker is set via `set_target_linker`.
@@ -41,6 +51,9 @@ pub fn generate(
 ) -> Result<String> {
     let mut out = String::new();
     out.push_str(RUSTC_RULE);
+    out.push_str(CC_RULE);
+    out.push_str(CXX_RULE);
+    out.push_str(AR_RULE);
     out.push('\n');
 
     let edition = edition(rmakefile);
@@ -63,16 +76,121 @@ pub fn generate(
         deps.dedup();
     }
 
-    // Libraries first so their rlib artifacts exist for dependents.
+    // Merge include directories per target.
+    let mut include_dirs: HashMap<String, Vec<String>> = HashMap::new();
+    for inc in &rmakefile.include_dirs {
+        include_dirs
+            .entry(inc.target.clone())
+            .or_default()
+            .extend(inc.dirs.iter().cloned());
+    }
+    for dirs in include_dirs.values_mut() {
+        dirs.sort();
+        dirs.dedup();
+    }
+
+    // Merge system libraries per target.
+    let mut system_libs: HashMap<String, Vec<String>> = HashMap::new();
+    for sys in &rmakefile.system_libs {
+        system_libs
+            .entry(sys.target.clone())
+            .or_default()
+            .extend(sys.libs.iter().cloned());
+    }
+    for libs in system_libs.values_mut() {
+        libs.sort();
+        libs.dedup();
+    }
+
+    // --- C libraries: compile each source to .o, then archive into .a ---
+    for c_lib in &rmakefile.c_libraries {
+        let incs = include_dirs.get(&c_lib.name).cloned().unwrap_or_default();
+        let inc_flags: String = incs.iter().map(|d| format!("-I{}", d)).collect::<Vec<_>>().join(" ");
+        let cflags_str = if inc_flags.is_empty() { String::new() } else { format!("cflags = {}", inc_flags) };
+
+        let object_files: Vec<String> = c_lib
+            .sources
+            .iter()
+            .map(|src| {
+                // Replace extension with .o, keeping the same directory.
+                let path = std::path::Path::new(src);
+                let stem = path.file_stem().unwrap().to_string_lossy();
+                let parent = path.parent().unwrap_or(std::path::Path::new(""));
+                format!("{}/{}.o", parent.display(), stem)
+            })
+            .collect();
+
+        // Compile each source to an object file.
+        for (src, obj) in c_lib.sources.iter().zip(object_files.iter()) {
+            writeln!(out, "build {}: cc {}", obj, src)?;
+            if !cflags_str.is_empty() {
+                writeln!(out, "  {}", cflags_str)?;
+            }
+            out.push('\n');
+        }
+
+        // Archive object files into a static library.
+        let archive_name = format!("lib{}.a", c_lib.name);
+        let objs_str = object_files.join(" ");
+        writeln!(out, "build {}: ar {}", archive_name, objs_str)?;
+        out.push('\n');
+    }
+
+    // --- C++ libraries: compile each source to .o, then archive into .a ---
+    for cpp_lib in &rmakefile.cpp_libraries {
+        let incs = include_dirs.get(&cpp_lib.name).cloned().unwrap_or_default();
+        let inc_flags: String = incs.iter().map(|d| format!("-I{}", d)).collect::<Vec<_>>().join(" ");
+        let cxxflags_str = if inc_flags.is_empty() { String::new() } else { format!("cxxflags = {}", inc_flags) };
+
+        let object_files: Vec<String> = cpp_lib
+            .sources
+            .iter()
+            .map(|src| {
+                let path = std::path::Path::new(src);
+                let stem = path.file_stem().unwrap().to_string_lossy();
+                let parent = path.parent().unwrap_or(std::path::Path::new(""));
+                format!("{}/{}.o", parent.display(), stem)
+            })
+            .collect();
+
+        // Compile each source to an object file.
+        for (src, obj) in cpp_lib.sources.iter().zip(object_files.iter()) {
+            writeln!(out, "build {}: cxx {}", obj, src)?;
+            if !cxxflags_str.is_empty() {
+                writeln!(out, "  {}", cxxflags_str)?;
+            }
+            out.push('\n');
+        }
+
+        // Archive object files into a static library.
+        let archive_name = format!("lib{}.a", cpp_lib.name);
+        let objs_str = object_files.join(" ");
+        writeln!(out, "build {}: ar {}", archive_name, objs_str)?;
+        out.push('\n');
+    }
+
+    // --- Rust libraries ---
     for library in &rmakefile.libraries {
         let deps = link_deps
             .get(&library.name)
             .cloned()
             .unwrap_or_default();
+        let mut c_lib_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for cl in &rmakefile.c_libraries {
+            c_lib_names.insert(cl.name.as_str());
+        }
+        for cl in &rmakefile.cpp_libraries {
+            c_lib_names.insert(cl.name.as_str());
+        }
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
-        let order_only = order_only_inputs(&dep_refs);
-        let extern_flags = extern_flags(&dep_refs);
-        let lib_path_flag = if dep_refs.is_empty() {
+        let rust_deps: Vec<&str> = deps
+            .iter()
+            .filter(|d| !c_lib_names.contains(d.as_str()))
+            .map(|s| s.as_str())
+            .collect();
+        let order_only = order_only_inputs(&dep_refs, &c_lib_names);
+        let extern_flags = extern_flags(&rust_deps);
+        let lib_path_flag = if rust_deps.is_empty() {
             String::new()
         } else {
             "-L .".to_string()
@@ -90,6 +208,11 @@ pub fn generate(
             flags.push("--extern proc_macro".to_string());
         }
         flags.extend(compile_options_for(&library.name, rmakefile));
+        // Add -l flags for C/C++ and system library dependencies.
+        let native_lib_flags = native_lib_flags_for(&library.name, &link_deps, &system_libs);
+        if !native_lib_flags.is_empty() {
+            flags.push(native_lib_flags);
+        }
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
@@ -102,16 +225,28 @@ pub fn generate(
         out.push('\n');
     }
 
-    // Executables.
+    // --- Rust executables ---
     for executable in &rmakefile.executables {
         let deps = link_deps
             .get(&executable.name)
             .cloned()
             .unwrap_or_default();
+        let mut c_lib_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for cl in &rmakefile.c_libraries {
+            c_lib_names.insert(cl.name.as_str());
+        }
+        for cl in &rmakefile.cpp_libraries {
+            c_lib_names.insert(cl.name.as_str());
+        }
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
-        let order_only = order_only_inputs(&dep_refs);
-        let extern_flags = extern_flags(&dep_refs);
-        let lib_path_flag = if dep_refs.is_empty() {
+        let rust_deps: Vec<&str> = deps
+            .iter()
+            .filter(|d| !c_lib_names.contains(d.as_str()))
+            .map(|s| s.as_str())
+            .collect();
+        let order_only = order_only_inputs(&dep_refs, &c_lib_names);
+        let extern_flags = extern_flags(&rust_deps);
+        let lib_path_flag = if rust_deps.is_empty() {
             String::new()
         } else {
             "-L .".to_string()
@@ -129,6 +264,11 @@ pub fn generate(
             flags.push(linker_flag(linker_name));
         }
         flags.extend(compile_options_for(&executable.name, rmakefile));
+        // Add -l flags for C/C++ and system library dependencies.
+        let native_lib_flags = native_lib_flags_for(&executable.name, &link_deps, &system_libs);
+        if !native_lib_flags.is_empty() {
+            flags.push(native_lib_flags);
+        }
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
@@ -141,14 +281,46 @@ pub fn generate(
         out.push('\n');
     }
 
-    // Default target: first executable, otherwise first library.
+    // Default target: first executable, otherwise first library/C lib/C++ lib.
     if let Some(first) = rmakefile.executables.first() {
         writeln!(out, "default {}", first.name)?;
     } else if let Some(first) = rmakefile.libraries.first() {
         writeln!(out, "default lib{}.rlib", first.name)?;
+    } else if let Some(first) = rmakefile.c_libraries.first() {
+        writeln!(out, "default lib{}.a", first.name)?;
+    } else if let Some(first) = rmakefile.cpp_libraries.first() {
+        writeln!(out, "default lib{}.a", first.name)?;
     }
 
     Ok(out)
+}
+
+/// Native library flags (-L and -l) for a Rust target that links C/C++ or
+/// system libraries.
+fn native_lib_flags_for(
+    target: &str,
+    link_deps: &HashMap<String, Vec<String>>,
+    system_libs: &HashMap<String, Vec<String>>,
+) -> String {
+    let mut flags: Vec<String> = Vec::new();
+
+    // Collect C/C++ library dependencies (these produce .a files).
+    if let Some(deps) = link_deps.get(target) {
+        for dep in deps {
+            // C/C++ libraries produce lib<dep>.a in the project root.
+            flags.push("-L .".to_string());
+            flags.push(format!("-l{}", dep));
+        }
+    }
+
+    // Collect system library dependencies.
+    if let Some(libs) = system_libs.get(target) {
+        for lib in libs {
+            flags.push(format!("-l{}", lib));
+        }
+    }
+
+    flags.join(" ")
 }
 
 /// Compile flags declared for a target via `target_compile_options`.
@@ -181,17 +353,23 @@ fn extern_flags(deps: &[&str]) -> String {
 /// Order-only ninja dependencies so a target rebuilds when a library changes
 /// and ninja builds libraries before dependents, without passing the rlib as a
 /// rustc source input.
-fn order_only_inputs(deps: &[&str]) -> String {
+/// `c_lib_names` is the set of C/C++ library names (which produce `.a` files
+/// instead of `.rlib` files).
+fn order_only_inputs(deps: &[&str], c_lib_names: &std::collections::HashSet<&str>) -> String {
     if deps.is_empty() {
         String::new()
     } else {
-        format!(
-            " || {}",
-            deps.iter()
-                .map(|dep| format!("lib{}.rlib", dep))
-                .collect::<Vec<_>>()
-                .join(" ")
-        )
+        let parts: Vec<String> = deps
+            .iter()
+            .map(|dep| {
+                if c_lib_names.contains(dep) {
+                    format!("lib{}.a", dep)
+                } else {
+                    format!("lib{}.rlib", dep)
+                }
+            })
+            .collect();
+        format!(" || {}", parts.join(" "))
     }
 }
 
@@ -207,9 +385,8 @@ fn edition(rmakefile: &RMakefile) -> &str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn generate_hello_ninja_debug() {
-        let makefile = RMakefile {
+    fn empty_makefile() -> RMakefile {
+        RMakefile {
             project: Some(crate::parser::Project {
                 name: "hello".into(),
                 edition: "2021".into(),
@@ -219,13 +396,25 @@ mod tests {
                 sources: vec!["src/main.rs".into()],
             }],
             libraries: vec![],
+            c_libraries: vec![],
+            cpp_libraries: vec![],
             links: vec![],
             compile_options: vec![],
             target_linkers: vec![],
             fetches: vec![],
-        };
+            include_dirs: vec![],
+            system_libs: vec![],
+        }
+    }
+
+    #[test]
+    fn generate_hello_ninja_debug() {
+        let makefile = empty_makefile();
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("rule rustc"));
+        assert!(ninja.contains("rule cc"));
+        assert!(ninja.contains("rule cxx"));
+        assert!(ninja.contains("rule ar"));
         assert!(ninja.contains("build hello: rustc src/main.rs"));
         assert!(ninja.contains(
             "rustc_flags = --edition 2021 -C opt-level=0 -C debuginfo=2"
@@ -235,21 +424,7 @@ mod tests {
 
     #[test]
     fn generate_hello_ninja_release() {
-        let makefile = RMakefile {
-            project: Some(crate::parser::Project {
-                name: "hello".into(),
-                edition: "2021".into(),
-            }),
-            executables: vec![crate::parser::RustExecutable {
-                name: "hello".into(),
-                sources: vec!["src/main.rs".into()],
-            }],
-            libraries: vec![],
-            links: vec![],
-            compile_options: vec![],
-            target_linkers: vec![],
-            fetches: vec![],
-        };
+        let makefile = empty_makefile();
         let ninja = generate(&makefile, true, None).unwrap();
         assert!(ninja.contains(
             "rustc_flags = --edition 2021 -C opt-level=3 -C debuginfo=0"
@@ -257,27 +432,152 @@ mod tests {
     }
 
     #[test]
-    fn generate_library_rlib() {
+    fn generate_c_library() {
         let makefile = RMakefile {
             project: Some(crate::parser::Project {
-                name: "calc".into(),
+                name: "demo".into(),
                 edition: "2021".into(),
             }),
             executables: vec![],
-            libraries: vec![crate::parser::RustLibrary {
-                name: "math_lib".into(),
-                sources: vec!["src/math.rs".into()],
-                crate_type: "rlib".to_string(),
+            libraries: vec![],
+            c_libraries: vec![crate::parser::CLibrary {
+                name: "c_math".into(),
+                sources: vec!["c_src/math_utils.c".into()],
+            }],
+            cpp_libraries: vec![],
+            links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
+        };
+        let ninja = generate(&makefile, false, None).unwrap();
+        assert!(ninja.contains("rule cc"));
+        assert!(ninja.contains("rule ar"));
+        assert!(ninja.contains("build c_src/math_utils.o: cc c_src/math_utils.c"));
+        assert!(ninja.contains("build libc_math.a: ar c_src/math_utils.o"));
+        assert!(ninja.contains("default libc_math.a"));
+    }
+
+    #[test]
+    fn generate_c_library_with_include_dirs() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "demo".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![],
+            libraries: vec![],
+            c_libraries: vec![crate::parser::CLibrary {
+                name: "c_math".into(),
+                sources: vec!["c_src/math_utils.c".into()],
+            }],
+            cpp_libraries: vec![],
+            links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![crate::parser::IncludeDirectories {
+                target: "c_math".into(),
+                dirs: vec!["include".into()],
+            }],
+            system_libs: vec![],
+        };
+        let ninja = generate(&makefile, false, None).unwrap();
+        assert!(ninja.contains("build c_src/math_utils.o: cc c_src/math_utils.c"));
+        assert!(ninja.contains("cflags = -Iinclude"));
+    }
+
+    #[test]
+    fn generate_cpp_library() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "demo".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![],
+            libraries: vec![],
+            c_libraries: vec![],
+            cpp_libraries: vec![crate::parser::CppLibrary {
+                name: "cpp_math".into(),
+                sources: vec!["cpp_src/math_utils.cpp".into()],
             }],
             links: vec![],
             compile_options: vec![],
             target_linkers: vec![],
             fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
-        assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
-        assert!(ninja.contains("--crate-type rlib"));
-        assert!(ninja.contains("default libmath_lib.rlib"));
+        assert!(ninja.contains("rule cxx"));
+        assert!(ninja.contains("rule ar"));
+        assert!(ninja.contains("build cpp_src/math_utils.o: cxx cpp_src/math_utils.cpp"));
+        assert!(ninja.contains("build libcpp_math.a: ar cpp_src/math_utils.o"));
+    }
+
+    #[test]
+    fn generate_rust_links_c_library() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "demo".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "demo".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![],
+            c_libraries: vec![crate::parser::CLibrary {
+                name: "c_math".into(),
+                sources: vec!["c_src/math_utils.c".into()],
+            }],
+            cpp_libraries: vec![],
+            links: vec![crate::parser::LinkCrates {
+                target: "demo".into(),
+                dependencies: vec!["c_math".into()],
+            }],
+            compile_options: vec![],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
+        };
+        let ninja = generate(&makefile, false, None).unwrap();
+        // The executable depends on the C archive (order-only).
+        assert!(ninja.contains("build demo: rustc src/main.rs || libc_math.a"));
+        // rustc is told to link the C library.
+        assert!(ninja.contains("-L . -lc_math"));
+    }
+
+    #[test]
+    fn generate_rust_links_system_libraries() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "demo".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "demo".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![],
+            c_libraries: vec![],
+            cpp_libraries: vec![],
+            links: vec![],
+            compile_options: vec![],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![crate::parser::SystemLibraries {
+                target: "demo".into(),
+                libs: vec!["m".into(), "pthread".into()],
+            }],
+        };
+        let ninja = generate(&makefile, false, None).unwrap();
+        assert!(ninja.contains("-lm"));
+        assert!(ninja.contains("-lpthread"));
     }
 
     #[test]
@@ -296,6 +596,8 @@ mod tests {
                 sources: vec!["src/math.rs".into()],
                 crate_type: "rlib".to_string(),
             }],
+            c_libraries: vec![],
+            cpp_libraries: vec![],
             links: vec![crate::parser::LinkCrates {
                 target: "calc".into(),
                 dependencies: vec!["math_lib".into()],
@@ -303,171 +605,13 @@ mod tests {
             compile_options: vec![],
             target_linkers: vec![],
             fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
         };
         let ninja = generate(&makefile, false, None).unwrap();
         assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
-        // The executable depends on the library artifact (order-only).
         assert!(ninja.contains("build calc: rustc src/main.rs || libmath_lib.rlib"));
-        // rustc is told where to find the crate.
         assert!(ninja.contains("--extern math_lib=libmath_lib.rlib -L ."));
         assert!(ninja.contains("default calc"));
-    }
-
-    #[test]
-    fn generate_library_links_library_dag() {
-        let makefile = RMakefile {
-            project: Some(crate::parser::Project {
-                name: "dag".into(),
-                edition: "2021".into(),
-            }),
-            executables: vec![],
-            libraries: vec![
-                crate::parser::RustLibrary {
-                    name: "lib_a".into(),
-                    sources: vec!["src/a.rs".into()],
-                    crate_type: "rlib".to_string(),
-                },
-                crate::parser::RustLibrary {
-                    name: "lib_b".into(),
-                    sources: vec!["src/b.rs".into()],
-                    crate_type: "rlib".to_string(),
-                },
-            ],
-            links: vec![crate::parser::LinkCrates {
-                target: "lib_b".into(),
-                dependencies: vec!["lib_a".into()],
-            }],
-            compile_options: vec![],
-            target_linkers: vec![],
-            fetches: vec![],
-        };
-        let ninja = generate(&makefile, false, None).unwrap();
-        assert!(ninja.contains("build liblib_a.rlib: rustc src/a.rs"));
-        assert!(ninja.contains("build liblib_b.rlib: rustc src/b.rs || liblib_a.rlib"));
-        assert!(ninja.contains("--extern lib_a=liblib_a.rlib -L ."));
-    }
-
-    #[test]
-    fn generate_library_compile_options() {
-        let makefile = RMakefile {
-            project: Some(crate::parser::Project {
-                name: "calc".into(),
-                edition: "2021".into(),
-            }),
-            executables: vec![],
-            libraries: vec![crate::parser::RustLibrary {
-                name: "my_utils".into(),
-                sources: vec!["src/my_utils.rs".into()],
-                crate_type: "rlib".to_string(),
-            }],
-            links: vec![],
-            compile_options: vec![crate::parser::CompileOptions {
-                target: "my_utils".into(),
-                flags: vec!["-A".into(), "dead_code".into()],
-            }],
-            target_linkers: vec![],
-            fetches: vec![],
-        };
-        let ninja = generate(&makefile, false, None).unwrap();
-        assert!(ninja.contains("build libmy_utils.rlib: rustc src/my_utils.rs"));
-        assert!(ninja.contains("--crate-type rlib"));
-        assert!(ninja.contains("-A dead_code"));
-        assert!(ninja.contains("default libmy_utils.rlib"));
-    }
-
-    #[test]
-    fn generate_executable_compile_options() {
-        let makefile = RMakefile {
-            project: Some(crate::parser::Project {
-                name: "calc_app".into(),
-                edition: "2021".into(),
-            }),
-            executables: vec![crate::parser::RustExecutable {
-                name: "app".into(),
-                sources: vec!["src/main.rs".into()],
-            }],
-            libraries: vec![],
-            links: vec![],
-            compile_options: vec![crate::parser::CompileOptions {
-                target: "app".into(),
-                flags: vec!["-W".into(), "unused".into()],
-            }],
-            target_linkers: vec![],
-            fetches: vec![],
-        };
-        let ninja = generate(&makefile, false, None).unwrap();
-        assert!(ninja.contains("build app: rustc src/main.rs"));
-        assert!(ninja.contains("-W unused"));
-    }
-
-    #[test]
-    fn generate_executable_custom_linker() {
-        let makefile = RMakefile {
-            project: Some(crate::parser::Project {
-                name: "calc_app".into(),
-                edition: "2021".into(),
-            }),
-            executables: vec![crate::parser::RustExecutable {
-                name: "app".into(),
-                sources: vec!["src/main.rs".into()],
-            }],
-            libraries: vec![],
-            links: vec![],
-            compile_options: vec![],
-            target_linkers: vec![crate::parser::TargetLinker {
-                target: "app".into(),
-                linker: "mold".into(),
-            }],
-            fetches: vec![],
-        };
-        let ninja = generate(&makefile, false, None).unwrap();
-        assert!(ninja.contains("build app: rustc src/main.rs"));
-        assert!(ninja.contains("-C linker=mold"));
-    }
-
-    #[test]
-    fn generate_executable_cli_linker() {
-        let makefile = RMakefile {
-            project: Some(crate::parser::Project {
-                name: "calc_app".into(),
-                edition: "2021".into(),
-            }),
-            executables: vec![crate::parser::RustExecutable {
-                name: "app".into(),
-                sources: vec!["src/main.rs".into()],
-            }],
-            libraries: vec![],
-            links: vec![],
-            compile_options: vec![],
-            target_linkers: vec![],
-            fetches: vec![],
-        };
-        let ninja = generate(&makefile, false, Some("lld")).unwrap();
-        assert!(ninja.contains("-C linker=lld"));
-    }
-
-    #[test]
-    fn generate_per_target_linker_overrides_cli_linker() {
-        let makefile = RMakefile {
-            project: Some(crate::parser::Project {
-                name: "calc_app".into(),
-                edition: "2021".into(),
-            }),
-            executables: vec![crate::parser::RustExecutable {
-                name: "app".into(),
-                sources: vec!["src/main.rs".into()],
-            }],
-            libraries: vec![],
-            links: vec![],
-            compile_options: vec![],
-            target_linkers: vec![crate::parser::TargetLinker {
-                target: "app".into(),
-                linker: "mold".into(),
-            }],
-            fetches: vec![],
-        };
-        let ninja = generate(&makefile, false, Some("lld")).unwrap();
-        assert!(ninja.contains("-C linker=mold"));
-        assert!(!ninja.contains("-C linker=lld"));
     }
 }

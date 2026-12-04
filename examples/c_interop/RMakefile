@@ -1,0 +1,6 @@
+project(c_interop_demo EDITION 2021)
+add_c_library(c_math SOURCES c_src/math_utils.c)
+target_include_directories(c_math PRIVATE include)
+add_rust_executable(demo SOURCES src/main.rs)
+target_link_crates(demo PRIVATE c_math)
+target_link_system_libraries(demo PRIVATE m)
