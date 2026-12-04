@@ -1,0 +1,13 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+my_utils = { path = "../my_utils" }
+math_ops = { path = "../math_ops" }
+itoa = "1.0.9"
+
+[[bin]]
+name = "app"
+path = "src/main.rs"

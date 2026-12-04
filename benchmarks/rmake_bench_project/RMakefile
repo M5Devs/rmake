@@ -1,0 +1,15 @@
+project(rmake_bench EDITION 2021)
+
+# Fetch itoa from crates.io via RMake's global artifact cache.
+fetch_crate(itoa VERSION 1.0.9)
+
+# Library targets.
+add_rust_library(my_utils SOURCES src/my_utils.rs)
+add_rust_library(math_ops SOURCES src/math_ops.rs)
+
+# Executable target.
+add_rust_executable(app SOURCES src/app/main.rs)
+
+# Dependency graph (mirrors the Cargo workspace).
+target_link_crates(math_ops PRIVATE my_utils)
+target_link_crates(app PRIVATE my_utils math_ops itoa)
