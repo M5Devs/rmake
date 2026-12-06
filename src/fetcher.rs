@@ -1,7 +1,7 @@
-use anyhow::{bail, Context, Result};
-use semver::{Version, VersionReq};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
+use crate::error::{Context, Result};
+use crate::hash::sha256_hex;
+use crate::json::Value;
+use crate::semver::{Version, VersionReq};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -62,10 +62,10 @@ impl Fetcher {
             let status = std::process::Command::new("curl")
                 .args(["-fsSL", "-o", &tarball.to_string_lossy(), &url])
                 .status()
-                .map_err(|e| anyhow::anyhow!("failed to start curl: {e}"))?;
+                .map_err(|e| anyhow!("failed to start curl: {e}"))?;
             if !status.success() {
                 let _ = fs::remove_file(&tarball);
-                anyhow::bail!("failed to download {name} {version} from crates.io");
+                bail!("failed to download {name} {version} from crates.io");
             }
         }
 
@@ -80,16 +80,16 @@ impl Fetcher {
                     &extract_dir.to_string_lossy(),
                 ])
                 .status()
-                .map_err(|e| anyhow::anyhow!("failed to start tar: {e}"))?;
+                .map_err(|e| anyhow!("failed to start tar: {e}"))?;
             if !status.success() {
                 let _ = fs::remove_dir_all(&extract_dir);
-                anyhow::bail!("failed to extract {name}-{version}.crate");
+                bail!("failed to extract {name}-{version}.crate");
             }
         }
 
         // Find the library entry point (src/lib.rs).
         let lib_path = find_lib_rs(&extract_dir)
-            .ok_or_else(|| anyhow::anyhow!("{name} {version} does not contain src/lib.rs"))?;
+            .ok_or_else(|| anyhow!("{name} {version} does not contain src/lib.rs"))?;
 
         // Read Cargo.toml to detect proc-macro and edition.
         let cargo_toml = extract_dir.join("Cargo.toml");
@@ -137,16 +137,16 @@ impl Fetcher {
                 &url,
             ])
             .output()
-            .map_err(|error| anyhow::anyhow!("failed to start curl: {error}"))?;
+            .map_err(|error| anyhow!("failed to start curl: {error}"))?;
         if !output.status.success() {
             bail!("failed to query crates.io for {name}");
         }
-        let response: Value = serde_json::from_slice(&output.stdout)
+        let response: Value = crate::json::parse(std::str::from_utf8(&output.stdout)?)
             .with_context(|| format!("failed to parse crates.io response for {name}"))?;
         let entries = response
             .get("versions")
             .and_then(Value::as_array)
-            .ok_or_else(|| anyhow::anyhow!("crates.io response for {name} has no versions"))?;
+            .ok_or_else(|| anyhow!("crates.io response for {name} has no versions"))?;
 
         let mut candidates = Vec::new();
         for entry in entries {
@@ -157,9 +157,8 @@ impl Fetcher {
                 }
             }
         }
-        let resolved = highest_matching(&req, &candidates).ok_or_else(|| {
-            anyhow::anyhow!("no published version of {name} matches `{requirement}`")
-        })?;
+        let resolved = highest_matching(&req, &candidates)
+            .ok_or_else(|| anyhow!("no published version of {name} matches `{requirement}`"))?;
         let resolved = resolved.to_string();
         if let Some(parent) = cache_path.parent() {
             fs::create_dir_all(parent)?;
@@ -169,9 +168,7 @@ impl Fetcher {
     }
 
     fn resolution_cache_path(&self, name: &str, requirement: &str) -> PathBuf {
-        let mut hasher = Sha256::new();
-        hasher.update(requirement.as_bytes());
-        let digest = format!("{:x}", hasher.finalize());
+        let digest = sha256_hex(requirement.as_bytes());
         self.cache_dir
             .join("resolved")
             .join(format!("{name}-{}.txt", &digest[..16]))

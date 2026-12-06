@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use crate::error::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -252,7 +252,7 @@ fn run_metadata_check(
 
     let output = command
         .output()
-        .map_err(|error| anyhow::anyhow!("failed to execute rustc: {error}"))?;
+        .map_err(|error| anyhow!("failed to execute rustc: {error}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

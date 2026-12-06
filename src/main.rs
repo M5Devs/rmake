@@ -1,18 +1,21 @@
+#[macro_use]
+mod error;
 mod cache;
 mod cli;
 mod converter;
 mod executor;
 mod fetcher;
 mod generator;
+mod hash;
+mod json;
 mod parser;
 mod preflight;
+mod semver;
+mod toml;
 
-use anyhow::Result;
-
-fn main() -> Result<()> {
+fn main() {
     if let Err(err) = cli::run() {
         eprintln!("error: {err}");
         std::process::exit(1);
     }
-    Ok(())
 }

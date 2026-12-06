@@ -12,9 +12,6 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   build:
     name: Build (${{ matrix.target }})
@@ -44,13 +41,39 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Install Ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Install Ninja (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install ninja -y --no-progress
+          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Bootstrap (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./bootstrap.sh
+
+      - name: Bootstrap (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python bootstrap.py
+
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./rmake build --release --target ${{ matrix.target }}
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\rmake.exe build --release --target ${{ matrix.target }}
 
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
@@ -58,17 +81,24 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/rmake" dist/
+          cp rmake dist/
           archive="rmake-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
           tar -czf "$archive" -C dist rmake
-          shasum -a 256 "$archive" > "$archive.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/rmake.exe" dist/
+          if (-not (Test-Path "rmake.exe")) {
+            if (Test-Path "rmake") { Copy-Item "rmake" "rmake.exe" }
+          }
+          Copy-Item "rmake.exe" dist/
           $archive = "rmake-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
           Compress-Archive -Path dist/rmake.exe -DestinationPath $archive -Force
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()

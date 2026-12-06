@@ -18,7 +18,7 @@
 #   - ninja
 #   - hyperfine (for accurate timing)
 #   - jq (for parsing hyperfine JSON output)
-#   - A pre-built rmake binary at target/debug/rmake (or built on first run)
+#   - A pre-built rmake binary at ./rmake (or built via ./bootstrap.sh on first run)
 #
 
 set -uo pipefail
@@ -35,7 +35,7 @@ BENCH_DIR="$REPO_ROOT/benchmarks"
 CARGO_PROJECT="$BENCH_DIR/cargo_bench_project"
 RMAKE_PROJECT="$BENCH_DIR/rmake_bench_project"
 RMAKE_CACHE_DIR="/tmp/rmake-bench-cache"
-RMAKE_BIN="$REPO_ROOT/target/debug/rmake"
+RMAKE_BIN="$REPO_ROOT/rmake"
 
 HYPERFINERUNS=5
 HYPERFINEWARMUPS=2
@@ -106,8 +106,8 @@ require_cmd jq
 
 if [[ ! -x "$RMAKE_BIN" ]]; then
     log "rmake binary not found at $RMAKE_BIN, building it..."
-    (cd "$REPO_ROOT" && cargo build --bin rmake --quiet) \
-        || err "failed to build rmake"
+    (cd "$REPO_ROOT" && ./bootstrap.sh >/dev/null) \
+        || err "failed to bootstrap rmake"
 fi
 log "Using rmake binary: $RMAKE_BIN"
 

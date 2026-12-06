@@ -1,5 +1,4 @@
-use anyhow::Result;
-use clap::Parser;
+use crate::error::Result;
 use std::path::Path;
 use std::process::Command;
 
@@ -14,69 +13,100 @@ use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
+const VERSION: &str = "0.1.0";
 
-/// RMake: a fast, CMake-inspired build tool for Rust.
-#[derive(Parser, Debug)]
-#[command(name = "rmake", about = "RMake: a fast, CMake-inspired build tool for Rust.", long_about = None)]
-pub struct Cli {
-    #[command(subcommand)]
-    pub command: Option<Commands>,
-}
+const GENERAL_HELP: &str = "\
+RMake: a fast, CMake-inspired build tool for Rust.
 
-#[derive(clap::Subcommand, Debug)]
+Usage: rmake [COMMAND]
+
+Commands:
+  build        Parse the RMakefile, run preflight checks, generate build.ninja and build with ninja
+  check        Parse the RMakefile and run preflight checks without invoking ninja
+  clean-cache  Wipe the global library artifact cache (~/.rmake/cache by default)
+  from-cargo   Convert a Cargo.toml project in the current directory into an RMakefile
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+";
+
+const BUILD_HELP: &str = "\
+Parse the RMakefile, run preflight checks, generate build.ninja and build with ninja
+
+Usage: rmake build [OPTIONS]
+
+Options:
+  -f, --file <FILE>      [default: RMakefile]
+      --release          Build in release mode (optimized)
+      --linker <LINKER>  Use the given linker for executables (e.g. mold or lld)
+      --target <TARGET>  Compile for the given target triple (e.g. wasm32-unknown-unknown)
+  -h, --help             Print help
+";
+
+const CHECK_HELP: &str = "\
+Parse the RMakefile and run preflight checks without invoking ninja
+
+Usage: rmake check [OPTIONS]
+
+Options:
+  -f, --file <FILE>      [default: RMakefile]
+      --release          Check using the release profile settings
+      --linker <LINKER>  Use the given linker for executables (e.g. mold or lld)
+      --target <TARGET>  Check for the given target triple (e.g. wasm32-unknown-unknown)
+  -h, --help             Print help
+";
+
+const FROM_CARGO_HELP: &str = "\
+Convert a Cargo.toml project in the current directory into an RMakefile
+
+Usage: rmake from-cargo [OPTIONS]
+
+Options:
+  -o, --output <OUTPUT>  [default: RMakefile]
+      --force            Overwrite an existing output file
+      --print            Print the generated RMakefile to stdout instead of writing it
+  -h, --help             Print help
+";
+
+#[derive(Debug)]
 pub enum Commands {
-    /// Parse the RMakefile, run preflight checks, generate build.ninja and build with ninja.
     Build {
-        #[arg(short = 'f', long = "file", default_value = DEFAULT_MAKEFILE)]
         file: String,
-        /// Build in release mode (optimized).
-        #[arg(long = "release")]
         release: bool,
-        /// Use the given linker for executables (e.g. mold or lld).
-        #[arg(long = "linker")]
         linker: Option<String>,
-        /// Compile for the given target triple (e.g. wasm32-unknown-unknown).
-        #[arg(long = "target")]
         target: Option<String>,
     },
-    /// Parse the RMakefile and run preflight checks without invoking ninja.
     Check {
-        #[arg(short = 'f', long = "file", default_value = DEFAULT_MAKEFILE)]
         file: String,
-        /// Check using the release profile settings.
-        #[arg(long = "release")]
         release: bool,
-        /// Use the given linker for executables (e.g. mold or lld).
-        #[arg(long = "linker")]
         linker: Option<String>,
-        /// Check for the given target triple (e.g. wasm32-unknown-unknown).
-        #[arg(long = "target")]
         target: Option<String>,
     },
-    /// Wipe the global library artifact cache (~/.rmake/cache by default).
     CleanCache,
-    /// Convert a Cargo.toml project in the current directory into an RMakefile.
     FromCargo {
-        /// Path of the RMakefile to write.
-        #[arg(short = 'o', long = "output", default_value = DEFAULT_MAKEFILE)]
         output: String,
-        /// Overwrite an existing output file.
-        #[arg(long = "force")]
         force: bool,
-        /// Print the generated RMakefile to stdout instead of writing it.
-        #[arg(long = "print")]
         print: bool,
     },
 }
 
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command.unwrap_or(Commands::Build {
-        file: DEFAULT_MAKEFILE.to_string(),
-        release: false,
-        linker: None,
-        target: None,
-    }) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args)? {
+        Some(command) => dispatch(command),
+        None => dispatch(Commands::Build {
+            file: DEFAULT_MAKEFILE.to_string(),
+            release: false,
+            linker: None,
+            target: None,
+        }),
+    }
+}
+
+fn dispatch(command: Commands) -> Result<()> {
+    match command {
         Commands::Build {
             file,
             release,
@@ -96,6 +126,151 @@ pub fn run() -> Result<()> {
             print,
         } => run_from_cargo(&output, force, print),
     }
+}
+
+fn parse_args(args: &[String]) -> Result<Option<Commands>> {
+    let Some(first) = args.first() else {
+        return Ok(None);
+    };
+    match first.as_str() {
+        "-h" | "--help" | "help" => {
+            print!("{GENERAL_HELP}");
+            std::process::exit(0);
+        }
+        "-V" | "--version" => {
+            println!("rmake {VERSION}");
+            std::process::exit(0);
+        }
+        "build" => parse_build(&args[1..]).map(Some),
+        "check" => parse_check(&args[1..]).map(Some),
+        "clean-cache" => parse_clean_cache(&args[1..]).map(Some),
+        "from-cargo" => parse_from_cargo(&args[1..]).map(Some),
+        other if other.starts_with('-') => {
+            bail!("unknown option '{other}'\n\n{GENERAL_HELP}")
+        }
+        other => bail!("unknown command '{other}'\n\n{GENERAL_HELP}"),
+    }
+}
+
+fn parse_build(args: &[String]) -> Result<Commands> {
+    let mut file = DEFAULT_MAKEFILE.to_string();
+    let mut release = false;
+    let mut linker = None;
+    let mut target = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        match argument {
+            "-f" | "--file" => file = take_value(args, &mut index, "--file")?,
+            "--release" => release = true,
+            "--linker" => linker = Some(take_value(args, &mut index, "--linker")?),
+            "--target" => target = Some(take_value(args, &mut index, "--target")?),
+            "-h" | "--help" => {
+                print!("{BUILD_HELP}");
+                std::process::exit(0);
+            }
+            _ if argument.starts_with("--file=") => file = argument["--file=".len()..].to_string(),
+            _ if argument.starts_with("--linker=") => {
+                linker = Some(argument["--linker=".len()..].to_string())
+            }
+            _ if argument.starts_with("--target=") => {
+                target = Some(argument["--target=".len()..].to_string())
+            }
+            other => bail!("unknown option '{other}' for 'build'\n\n{BUILD_HELP}"),
+        }
+        index += 1;
+    }
+    Ok(Commands::Build {
+        file,
+        release,
+        linker,
+        target,
+    })
+}
+
+fn parse_check(args: &[String]) -> Result<Commands> {
+    let mut file = DEFAULT_MAKEFILE.to_string();
+    let mut release = false;
+    let mut linker = None;
+    let mut target = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        match argument {
+            "-f" | "--file" => file = take_value(args, &mut index, "--file")?,
+            "--release" => release = true,
+            "--linker" => linker = Some(take_value(args, &mut index, "--linker")?),
+            "--target" => target = Some(take_value(args, &mut index, "--target")?),
+            "-h" | "--help" => {
+                print!("{CHECK_HELP}");
+                std::process::exit(0);
+            }
+            _ if argument.starts_with("--file=") => file = argument["--file=".len()..].to_string(),
+            _ if argument.starts_with("--linker=") => {
+                linker = Some(argument["--linker=".len()..].to_string())
+            }
+            _ if argument.starts_with("--target=") => {
+                target = Some(argument["--target=".len()..].to_string())
+            }
+            other => bail!("unknown option '{other}' for 'check'\n\n{CHECK_HELP}"),
+        }
+        index += 1;
+    }
+    Ok(Commands::Check {
+        file,
+        release,
+        linker,
+        target,
+    })
+}
+
+fn parse_clean_cache(args: &[String]) -> Result<Commands> {
+    if let Some(argument) = args.first() {
+        match argument.as_str() {
+            "-h" | "--help" => {
+                print!("Wipe the global library artifact cache.\n\nUsage: rmake clean-cache\n");
+                std::process::exit(0);
+            }
+            other => bail!("unexpected argument '{other}' for 'clean-cache'"),
+        }
+    }
+    Ok(Commands::CleanCache)
+}
+
+fn parse_from_cargo(args: &[String]) -> Result<Commands> {
+    let mut output = DEFAULT_MAKEFILE.to_string();
+    let mut force = false;
+    let mut print = false;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        match argument {
+            "-o" | "--output" => output = take_value(args, &mut index, "--output")?,
+            "--force" => force = true,
+            "--print" => print = true,
+            "-h" | "--help" => {
+                print!("{FROM_CARGO_HELP}");
+                std::process::exit(0);
+            }
+            _ if argument.starts_with("--output=") => {
+                output = argument["--output=".len()..].to_string()
+            }
+            other => bail!("unknown option '{other}' for 'from-cargo'\n\n{FROM_CARGO_HELP}"),
+        }
+        index += 1;
+    }
+    Ok(Commands::FromCargo {
+        output,
+        force,
+        print,
+    })
+}
+
+fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String> {
+    *index += 1;
+    args.get(*index)
+        .cloned()
+        .ok_or_else(|| anyhow!("missing value for {flag}"))
 }
 
 /// Profile selected by the `--release` flag.
@@ -304,5 +479,113 @@ fn maybe_log_linker_autodetection(linker: Option<&str>) {
     }
     if Command::new("mold").arg("--version").status().is_ok() {
         eprintln!("rmake: mold detected in PATH; pass --linker mold to use it");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn defaults_to_build_without_arguments() {
+        assert!(parse_args(&[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_build_options() {
+        let parsed = parse_args(&args(&[
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-f",
+            "Build.file",
+        ]))
+        .unwrap()
+        .unwrap();
+        match parsed {
+            Commands::Build {
+                file,
+                release,
+                linker,
+                target,
+            } => {
+                assert_eq!(file, "Build.file");
+                assert!(release);
+                assert!(linker.is_none());
+                assert_eq!(target.as_deref(), Some("wasm32-unknown-unknown"));
+            }
+            _ => panic!("expected build"),
+        }
+    }
+
+    #[test]
+    fn parses_inline_flag_values() {
+        let parsed = parse_args(&args(&[
+            "check",
+            "--file=Custom",
+            "--linker=mold",
+            "--target=x86_64-unknown-linux-gnu",
+        ]))
+        .unwrap()
+        .unwrap();
+        match parsed {
+            Commands::Check {
+                file,
+                linker,
+                target,
+                ..
+            } => {
+                assert_eq!(file, "Custom");
+                assert_eq!(linker.as_deref(), Some("mold"));
+                assert_eq!(target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+            }
+            _ => panic!("expected check"),
+        }
+    }
+
+    #[test]
+    fn parses_from_cargo_options() {
+        let parsed = parse_args(&args(&[
+            "from-cargo",
+            "--output",
+            "RMakefile.gen",
+            "--force",
+            "--print",
+        ]))
+        .unwrap()
+        .unwrap();
+        match parsed {
+            Commands::FromCargo {
+                output,
+                force,
+                print,
+            } => {
+                assert_eq!(output, "RMakefile.gen");
+                assert!(force);
+                assert!(print);
+            }
+            _ => panic!("expected from-cargo"),
+        }
+    }
+
+    #[test]
+    fn parses_clean_cache() {
+        assert!(matches!(
+            parse_args(&args(&["clean-cache"])).unwrap().unwrap(),
+            Commands::CleanCache
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_commands_and_options() {
+        assert!(parse_args(&args(&["bogus"])).is_err());
+        assert!(parse_args(&args(&["build", "--bogus"])).is_err());
+        assert!(parse_args(&args(&["build", "--file"])).is_err());
+        assert!(parse_args(&args(&["from-cargo", "--output"])).is_err());
     }
 }

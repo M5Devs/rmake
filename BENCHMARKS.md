@@ -269,9 +269,9 @@ source "$HOME/.cargo/bin/env"
 # Install build tools
 sudo apt-get install -y ninja-build hyperfine
 
-# Build RMake
+# Build RMake (self-hosted; Cargo is only used for the comparison project)
 cd /path/to/rmake
-cargo build --bin rmake
+./bootstrap.sh
 ```
 
 ### Running the Benchmark

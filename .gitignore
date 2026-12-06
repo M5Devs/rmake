@@ -1,9 +1,24 @@
-/target
+# RMake build outputs
 build.ninja
 .ninja_log
+/rmake
+/rmake.exe
+/rmake-bootstrap
+/rmake-bootstrap.exe
+/rmake-tests
+/rmake-tests.exe
+*.rlib
+*.o
+*.a
+dist/
+
+# Example binaries
 examples/hello/hello
 examples/multi_target/calc
 examples/multi_target/libmath_lib.rlib
+examples/fetch_demo/demo
+examples/c_interop/demo
+
 # Agent workspace metadata
 .openhands/
 

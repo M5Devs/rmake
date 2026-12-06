@@ -1,5 +1,5 @@
-use anyhow::Result;
-use sha2::{Digest, Sha256};
+use crate::error::Result;
+use crate::hash::sha256_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -109,29 +109,24 @@ pub fn compile_hash(
     compile_options: &[String],
     profile: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(crate_name.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(edition.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(profile.as_bytes());
-    hasher.update(b"\0");
+    let mut data = Vec::new();
+    data.extend_from_slice(crate_name.as_bytes());
+    data.push(0);
+    data.extend_from_slice(edition.as_bytes());
+    data.push(0);
+    data.extend_from_slice(profile.as_bytes());
+    data.push(0);
     for flag in compile_options {
-        hasher.update(flag.as_bytes());
-        hasher.update(b"\0");
+        data.extend_from_slice(flag.as_bytes());
+        data.push(0);
     }
     for source in sources {
         if let Ok(content) = fs::read(source) {
-            hasher.update(&content);
+            data.extend_from_slice(&content);
         }
-        hasher.update(b"\0");
+        data.push(0);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in &digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    sha256_hex(&data)
 }
 
 #[cfg(test)]

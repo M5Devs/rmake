@@ -11,8 +11,15 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
+  <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
   <a href="#testing"><img alt="Tests passing" src="https://img.shields.io/badge/tests-passing-brightgreen.svg"/></a>
   <a href="https://ninja-build.org/"><img alt="Ninja backend" src="https://img.shields.io/badge/backend-ninja-00ADD8.svg"/></a>
+</p>
+
+<p>
+  <strong>100% self-hosted:</strong> RMake has no Cargo manifest. A zero-dependency
+  bootstrap compiles it with <code>rustc</code>, then RMake rebuilds itself from its
+  own <code>RMakefile</code>.
 </p>
 
 <p>
@@ -176,7 +183,7 @@ by a file you can read in one sitting.
 
 ### Prerequisites
 
-- A Rust toolchain (`rustc` and `cargo`; edition 2021 or newer).
+- A Rust toolchain with `rustc` (edition 2021 or newer). Cargo is **not** required.
 - [Ninja](https://ninja-build.org/) on `PATH`.
 - Optional: `gcc`, `g++`, and `ar` for C/C++ targets.
 - Optional: `curl` and `tar` for `fetch_crate` (both are standard on macOS,
@@ -193,19 +200,28 @@ sudo apt install ninja-build
 choco install ninja
 ```
 
-### Install
+### Install (self-hosted bootstrap)
+
+RMake builds itself without Cargo. The bootstrap script compiles a minimal
+`rmake` with plain `rustc`, then uses it to build the optimized release binary
+from the root `RMakefile`:
 
 ```bash
 git clone https://github.com/M5Devs/rmake.git
 cd rmake
-cargo install --path .
+./bootstrap.sh          # Windows: python bootstrap.py
 ```
 
-Or build a release binary without installing:
+The finished binary is `./rmake` (`rmake.exe` on Windows). Put it on your PATH:
 
 ```bash
-cargo build --release
-export PATH="$PWD/target/release:$PATH"   # Windows: add target\release to PATH
+install -m 755 rmake ~/.local/bin/rmake
+```
+
+To run the full test suite during bootstrap:
+
+```bash
+./bootstrap.sh --test   # Windows: python bootstrap.py --test
 ```
 
 ### Hello, RMake
@@ -380,12 +396,16 @@ TextMate-compatible editor.
 
 ## Testing
 
+RMake tests itself with `rustc --test`; there is no Cargo harness:
+
 ```bash
-cargo test
+./bootstrap.sh --test   # Windows: python bootstrap.py --test
+./rmake check           # parse and pre-flight the root RMakefile
 ```
 
-The suite covers the parser, pre-flight, generator, cache, fetcher, executor, and
-the Cargo converter. CI runs it on Linux, macOS, and Windows.
+The suite covers the parser, pre-flight, generator, cache, fetcher, executor, the
+Cargo converter, semver resolution, TOML parsing, JSON parsing, and the local
+SHA-256 implementation. CI runs it on Linux, macOS, and Windows.
 
 ---
 
@@ -401,8 +421,8 @@ Cargo and RMake on the included benchmark projects.
 Issues and pull requests are welcome. Before sending a change:
 
 ```bash
-cargo fmt
-cargo test
+rustfmt --edition 2021 src/*.rs
+./bootstrap.sh --test
 ```
 
 Please keep the parser and generator deterministic. A build file should produce

@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use crate::error::Result;
 use std::collections::HashSet;
 
 /// A parsed `project(<name> EDITION <edition>)` declaration.
@@ -219,10 +219,10 @@ fn strip_comment(line: &str) -> &str {
 fn split_directive(line: &str, lineno: usize) -> Result<(&str, &str)> {
     let open = line
         .find('(')
-        .ok_or_else(|| anyhow::anyhow!("expected '(' in directive at line {lineno}"))?;
+        .ok_or_else(|| anyhow!("expected '(' in directive at line {lineno}"))?;
     let close = line
         .rfind(')')
-        .ok_or_else(|| anyhow::anyhow!("expected ')' in directive at line {lineno}"))?;
+        .ok_or_else(|| anyhow!("expected ')' in directive at line {lineno}"))?;
     if close < open {
         bail!("malformed directive at line {lineno}");
     }
@@ -249,9 +249,7 @@ fn parse_executable(args: &str, lineno: usize) -> Result<RustExecutable> {
     let sources_idx = tokens
         .iter()
         .position(|token| *token == "SOURCES")
-        .ok_or_else(|| {
-            anyhow::anyhow!("expected SOURCES in add_rust_executable at line {lineno}")
-        })?;
+        .ok_or_else(|| anyhow!("expected SOURCES in add_rust_executable at line {lineno}"))?;
     if sources_idx != 1 {
         bail!("expected '<name> SOURCES <files...>' at line {lineno}");
     }
@@ -277,7 +275,7 @@ fn parse_library(args: &str, lineno: usize) -> Result<RustLibrary> {
     let sources_idx = tokens
         .iter()
         .position(|token| *token == "SOURCES")
-        .ok_or_else(|| anyhow::anyhow!("expected SOURCES in add_rust_library at line {lineno}"))?;
+        .ok_or_else(|| anyhow!("expected SOURCES in add_rust_library at line {lineno}"))?;
     if sources_idx != 1 {
         bail!("expected '<name> SOURCES <files...>' at line {lineno}");
     }
@@ -383,7 +381,7 @@ fn parse_c_library(args: &str, lineno: usize) -> Result<CLibrary> {
     let sources_idx = tokens
         .iter()
         .position(|token| *token == "SOURCES")
-        .ok_or_else(|| anyhow::anyhow!("expected SOURCES in add_c_library at line {lineno}"))?;
+        .ok_or_else(|| anyhow!("expected SOURCES in add_c_library at line {lineno}"))?;
     if sources_idx != 1 {
         bail!("expected '<name> SOURCES <files...>' at line {lineno}");
     }
@@ -409,7 +407,7 @@ fn parse_cpp_library(args: &str, lineno: usize) -> Result<CppLibrary> {
     let sources_idx = tokens
         .iter()
         .position(|token| *token == "SOURCES")
-        .ok_or_else(|| anyhow::anyhow!("expected SOURCES in add_cpp_library at line {lineno}"))?;
+        .ok_or_else(|| anyhow!("expected SOURCES in add_cpp_library at line {lineno}"))?;
     if sources_idx != 1 {
         bail!("expected '<name> SOURCES <files...>' at line {lineno}");
     }

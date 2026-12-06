@@ -4,7 +4,8 @@
 //! translates crates.io dependencies into `fetch_crate(...)` declarations, and
 //! renders a ready-to-run `RMakefile`.
 
-use anyhow::{bail, Context, Result};
+use crate::error::{Context, Result};
+use crate::toml;
 use std::fs;
 use std::path::Path;
 
@@ -50,12 +51,12 @@ pub fn parse_cargo_toml(content: &str) -> Result<CargoProject> {
     let package_table = value
         .get("package")
         .and_then(toml::Value::as_table)
-        .ok_or_else(|| anyhow::anyhow!("Cargo.toml is missing a [package] table"))?;
+        .ok_or_else(|| anyhow!("Cargo.toml is missing a [package] table"))?;
     let package = package_table
         .get("name")
         .and_then(toml::Value::as_str)
         .filter(|name| !name.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("[package] is missing a name"))?;
+        .ok_or_else(|| anyhow!("[package] is missing a name"))?;
 
     let mut dependencies = Vec::new();
     let mut skipped = Vec::new();

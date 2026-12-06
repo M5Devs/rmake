@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
 
-use anyhow::Result;
+use crate::error::Result;
 
 use crate::parser::RMakefile;
 

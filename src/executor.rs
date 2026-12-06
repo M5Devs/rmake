@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use std::process::Command;
 
 /// Invoke `ninja -f <build_file>` and surface any failure.
@@ -7,10 +7,10 @@ pub fn execute(build_file: &str) -> Result<()> {
         .arg("-f")
         .arg(build_file)
         .status()
-        .map_err(|error| anyhow::anyhow!("failed to start ninja: {error}"))?;
+        .map_err(|error| anyhow!("failed to start ninja: {error}"))?;
 
     if !status.success() {
-        anyhow::bail!("ninja exited with status: {status}");
+        bail!("ninja exited with status: {status}");
     }
     Ok(())
 }
