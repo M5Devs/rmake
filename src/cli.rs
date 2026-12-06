@@ -679,18 +679,30 @@ mod tests {
     #[test]
     fn discovers_build_files_in_priority_order() {
         let dir = test_dir("discover-priority");
-        for name in [
-            "rmakelists.txt",
-            "rmakefile",
-            "RMake.toml",
-            "RMakeLists.txt",
-        ] {
+        // `rmakefile` is intentionally omitted: macOS and Windows filesystems
+        // are case-insensitive, so it would alias `RMakefile` and win early.
+        for name in ["rmakelists.txt", "RMake.toml", "RMakeLists.txt"] {
             std::fs::write(dir.join(name), "").unwrap();
         }
         assert_eq!(discover_build_file_in(&dir).unwrap(), "RMakeLists.txt");
         std::fs::write(dir.join("RMakefile"), "").unwrap();
         assert_eq!(discover_build_file_in(&dir).unwrap(), "RMakefile");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_lowercase_aliases() {
+        let case_insensitive = cfg!(any(target_os = "macos", windows));
+        for (name, uppercase) in [
+            ("rmakefile", "RMakefile"),
+            ("rmakelists.txt", "RMakeLists.txt"),
+        ] {
+            let dir = test_dir(&format!("discover-lower-{name}"));
+            std::fs::write(dir.join(name), "").unwrap();
+            let expected = if case_insensitive { uppercase } else { name };
+            assert_eq!(discover_build_file_in(&dir).unwrap(), expected);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
