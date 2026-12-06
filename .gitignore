@@ -24,3 +24,6 @@ examples/c_interop/demo
 
 # Node (VS Code extension manifest tooling)
 node_modules/
+
+# VS Code extension package artifacts
+*.vsix

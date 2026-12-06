@@ -1,13 +1,13 @@
 {
-  "name": "rmake-language",
-  "displayName": "RMake",
+  "name": "rmake",
+  "displayName": "RMake - Modern Build System for Rust",
   "description": "Syntax highlighting and language support for RMake build files.",
-  "version": "0.4.0",
-  "publisher": "M5Devs",
+  "version": "0.4.1",
+  "publisher": "m5dev",
   "license": "LGPL-3.0",
-  "private": true,
+  "icon": "icon.png",
   "engines": {
-    "vscode": "^1.70.0"
+    "vscode": "^1.74.0"
   },
   "categories": [
     "Programming Languages"
@@ -18,6 +18,10 @@
     "rust",
     "build-system"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/M5Devs/rmake"
+  },
   "contributes": {
     "languages": [
       {

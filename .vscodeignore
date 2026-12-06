@@ -1,0 +1,29 @@
+# Repository-only files: never ship these in the extension.
+src/
+target/
+examples/
+benches/
+benchmarks/
+scripts/
+.github/
+.openhands/
+*.rs
+bootstrap.*
+BENCHMARKS.md
+RMakefile
+build.ninja
+.ninja_log
+rmake
+rmake-bootstrap
+rmake-tests
+*.vsix
+
+# Ship only the language extension payload.
+**
+!package.json
+!README.md
+!LICENSE
+!icon.png
+!language-configuration.json
+!syntaxes
+!syntaxes/**
