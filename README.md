@@ -250,6 +250,52 @@ rmake build
 RMake writes `build.ninja` next to the `RMakefile` and runs Ninja. Add
 `build.ninja` and `.ninja_log` to `.gitignore`.
 
+### Build-file discovery
+
+`rmake build` and `rmake check` search the current directory when `-f/--file`
+is not given. The first match wins:
+
+1. `RMakefile`
+2. `RMakeLists.txt`
+3. `RMake.toml`
+4. `rmakefile`
+5. `rmakelists.txt`
+
+If none exists, RMake stops with:
+
+```text
+Error: No RMake build file found. (Looked for: RMakefile, RMakeLists.txt, RMake.toml)
+```
+
+Pass `-f <file>` to select a file explicitly.
+
+### RMake.toml manifests
+
+For a Cargo-like experience, `RMake.toml` maps tables onto the same target
+model:
+
+```toml
+[project]
+name = "calc_app"
+edition = "2021"
+
+[[bin]]
+name = "calc"
+sources = ["src/main.rs"]
+
+[[lib]]
+name = "math_lib"
+sources = ["src/math.rs"]
+crate-type = "rlib"
+
+[dependencies]
+itoa = "1"
+```
+
+`[[bin]]` and `[[lib]]` are arrays of tables, so a manifest can declare several
+targets. `[dependencies]` accepts a version string or a table with a `version`
+key; each dependency is fetched and linked into every declared target.
+
 ### Release and check
 
 ```bash
@@ -331,7 +377,7 @@ sources, resolved version requirements, and content-addressed `.rlib` artifacts.
 | `rmake build --release` | Build with release flags. |
 | `rmake build --target <triple>` | Cross-compile, e.g. `wasm32-unknown-unknown`. |
 | `rmake build --linker <name>` | Use `mold`, `lld`, or another linker. |
-| `rmake build -f <file>` | Use a different makefile (default `RMakefile`). |
+| `rmake build -f <file>` | Use a specific build file (default: auto-discovered). |
 | `rmake check` | Parse and pre-flight only; no Ninja invocation. |
 | `rmake from-cargo` | Convert `Cargo.toml` in the current directory to `RMakefile`. |
 | `rmake clean-cache` | Delete the global artifact cache. |

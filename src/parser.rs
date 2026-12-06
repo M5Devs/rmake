@@ -207,6 +207,185 @@ pub fn parse(content: &str) -> Result<RMakefile> {
     Ok(makefile)
 }
 
+/// Read and parse a build file, routing TOML manifests through [`parse_toml`].
+pub fn parse_file(path: &str) -> Result<RMakefile> {
+    let content = std::fs::read_to_string(path)?;
+    if path.to_ascii_lowercase().ends_with(".toml") {
+        parse_toml(&content)
+    } else {
+        parse(&content)
+    }
+}
+
+/// Parse an `RMake.toml` manifest into the same [`RMakefile`] model used by
+/// the CMake-style parser.
+///
+/// Supported shape:
+///
+/// ```toml
+/// [project]
+/// name = "demo"
+/// edition = "2021"
+///
+/// [[bin]]
+/// name = "demo"
+/// sources = ["src/main.rs"]
+///
+/// [[lib]]
+/// name = "math"
+/// sources = ["src/math.rs"]
+///
+/// [dependencies]
+/// itoa = "1"
+/// ```
+pub fn parse_toml(content: &str) -> Result<RMakefile> {
+    let value = crate::toml::from_str(content)
+        .map_err(|error| anyhow!("failed to parse RMake.toml: {error}"))?;
+    let root = value
+        .as_table()
+        .ok_or_else(|| anyhow!("RMake.toml must contain a table"))?;
+    let project = root
+        .get("project")
+        .and_then(crate::toml::Value::as_table)
+        .ok_or_else(|| anyhow!("RMake.toml is missing a [project] table"))?;
+    let project_name = project
+        .get("name")
+        .and_then(crate::toml::Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| anyhow!("[project] is missing a name"))?
+        .to_string();
+    let edition = match project.get("edition") {
+        Some(crate::toml::Value::String(edition)) if !edition.trim().is_empty() => edition.clone(),
+        Some(crate::toml::Value::Integer(edition)) => edition.to_string(),
+        _ => "2021".to_string(),
+    };
+
+    let mut makefile = RMakefile {
+        project: Some(Project {
+            name: project_name.clone(),
+            edition,
+        }),
+        ..RMakefile::default()
+    };
+
+    if let Some(bins) = root.get("bin").and_then(crate::toml::Value::as_array) {
+        for (index, bin) in bins.iter().enumerate() {
+            let table = bin
+                .as_table()
+                .ok_or_else(|| anyhow!("[[bin]] entry {} must be a table", index + 1))?;
+            let name = table
+                .get("name")
+                .and_then(crate::toml::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| project_name.replace('-', "_"));
+            let sources = sources_from(table.get("sources"))
+                .unwrap_or_else(|| vec!["src/main.rs".to_string()]);
+            makefile.executables.push(RustExecutable { name, sources });
+        }
+    }
+
+    if let Some(libs) = root.get("lib").and_then(crate::toml::Value::as_array) {
+        for (index, library) in libs.iter().enumerate() {
+            let table = library
+                .as_table()
+                .ok_or_else(|| anyhow!("[[lib]] entry {} must be a table", index + 1))?;
+            let name = table
+                .get("name")
+                .and_then(crate::toml::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}_lib", project_name.replace('-', "_")));
+            let sources = sources_from(table.get("sources"))
+                .unwrap_or_else(|| vec!["src/lib.rs".to_string()]);
+            let crate_type = table
+                .get("crate-type")
+                .or_else(|| table.get("crate_type"))
+                .and_then(crate::toml::Value::as_str)
+                .unwrap_or("rlib")
+                .to_string();
+            makefile.libraries.push(RustLibrary {
+                name,
+                sources,
+                crate_type,
+            });
+        }
+    }
+
+    if makefile.executables.is_empty() && makefile.libraries.is_empty() {
+        bail!("RMake.toml defines no [[bin]] or [[lib]] targets");
+    }
+
+    let mut dependencies = Vec::new();
+    if let Some(table) = root
+        .get("dependencies")
+        .and_then(crate::toml::Value::as_table)
+    {
+        for (name, value) in table {
+            let version = dependency_version(name, value)?;
+            makefile.fetches.push(FetchCrate {
+                name: name.clone(),
+                version,
+            });
+            dependencies.push(name.replace('-', "_"));
+        }
+    }
+
+    if !dependencies.is_empty() {
+        let targets: Vec<String> = makefile
+            .executables
+            .iter()
+            .map(|executable| executable.name.clone())
+            .chain(
+                makefile
+                    .libraries
+                    .iter()
+                    .map(|library| library.name.clone()),
+            )
+            .collect();
+        for target in targets {
+            makefile.links.push(LinkCrates {
+                target,
+                dependencies: dependencies.clone(),
+            });
+        }
+    }
+
+    Ok(makefile)
+}
+
+fn sources_from(value: Option<&crate::toml::Value>) -> Option<Vec<String>> {
+    match value {
+        Some(crate::toml::Value::String(source)) => Some(vec![source.clone()]),
+        Some(crate::toml::Value::Array(values)) => {
+            let sources: Vec<String> = values
+                .iter()
+                .filter_map(crate::toml::Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if sources.is_empty() {
+                None
+            } else {
+                Some(sources)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn dependency_version(name: &str, value: &crate::toml::Value) -> Result<String> {
+    match value {
+        crate::toml::Value::String(version) if !version.trim().is_empty() => Ok(version.clone()),
+        crate::toml::Value::Table(table) => table
+            .get("version")
+            .and_then(crate::toml::Value::as_str)
+            .filter(|version| !version.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("dependency `{name}` in RMake.toml must specify a `version`")),
+        _ => bail!(
+            "dependency `{name}` in RMake.toml must be a version string or a table with `version`"
+        ),
+    }
+}
+
 /// Remove a trailing `#` comment from a line.
 fn strip_comment(line: &str) -> &str {
     match line.find('#') {
@@ -943,5 +1122,64 @@ target_link_crates(demo PRIVATE c_math)
         assert_eq!(makefile.c_libraries.len(), 1);
         assert_eq!(makefile.links[0].dependencies, vec!["c_math"]);
         assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_toml_manifest_maps_project_targets_and_dependencies() {
+        let content = "\
+[project]
+name = \"demo\"
+edition = \"2021\"
+
+[[bin]]
+name = \"app\"
+sources = [\"src/main.rs\"]
+
+[[lib]]
+name = \"math\"
+sources = [\"src/math.rs\"]
+crate-type = \"rlib\"
+
+[dependencies]
+itoa = \"1\"
+anyhow = { version = \"1\" }
+";
+        let makefile = parse_toml(content).unwrap();
+        let project = makefile.project.as_ref().unwrap();
+        assert_eq!(project.name, "demo");
+        assert_eq!(project.edition, "2021");
+        assert_eq!(makefile.executables.len(), 1);
+        assert_eq!(makefile.executables[0].name, "app");
+        assert_eq!(makefile.executables[0].sources, vec!["src/main.rs"]);
+        assert_eq!(makefile.libraries.len(), 1);
+        assert_eq!(makefile.libraries[0].name, "math");
+        assert_eq!(makefile.libraries[0].crate_type, "rlib");
+        assert_eq!(makefile.fetches.len(), 2);
+        assert_eq!(makefile.links.len(), 2);
+        assert_eq!(makefile.links[0].dependencies.len(), 2);
+        assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_toml_manifest_defaults_target_names_and_sources() {
+        let content = "\
+[project]
+name = \"demo\"
+
+[[bin]]
+
+[[lib]]
+";
+        let makefile = parse_toml(content).unwrap();
+        assert_eq!(makefile.executables[0].name, "demo");
+        assert_eq!(makefile.executables[0].sources, vec!["src/main.rs"]);
+        assert_eq!(makefile.libraries[0].name, "demo_lib");
+        assert_eq!(makefile.libraries[0].sources, vec!["src/lib.rs"]);
+    }
+
+    #[test]
+    fn parse_toml_manifest_requires_project_table() {
+        let error = parse_toml("[[bin]]\nname = \"app\"\n").unwrap_err();
+        assert!(error.to_string().contains("missing a [project] table"));
     }
 }

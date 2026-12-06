@@ -13,7 +13,15 @@ use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
+
+const BUILD_FILE_CANDIDATES: [&str; 5] = [
+    "RMakefile",
+    "RMakeLists.txt",
+    "RMake.toml",
+    "rmakefile",
+    "rmakelists.txt",
+];
 
 const GENERAL_HELP: &str = "\
 RMake: a fast, CMake-inspired build tool for Rust.
@@ -38,7 +46,7 @@ Parse the RMakefile, run preflight checks, generate build.ninja and build with n
 Usage: rmake build [OPTIONS]
 
 Options:
-  -f, --file <FILE>      [default: RMakefile]
+  -f, --file <FILE>      [default: auto-discovered]
       --release          Build in release mode (optimized)
       --linker <LINKER>  Use the given linker for executables (e.g. mold or lld)
       --target <TARGET>  Compile for the given target triple (e.g. wasm32-unknown-unknown)
@@ -51,7 +59,7 @@ Parse the RMakefile and run preflight checks without invoking ninja
 Usage: rmake check [OPTIONS]
 
 Options:
-  -f, --file <FILE>      [default: RMakefile]
+  -f, --file <FILE>      [default: auto-discovered]
       --release          Check using the release profile settings
       --linker <LINKER>  Use the given linker for executables (e.g. mold or lld)
       --target <TARGET>  Check for the given target triple (e.g. wasm32-unknown-unknown)
@@ -73,13 +81,13 @@ Options:
 #[derive(Debug)]
 pub enum Commands {
     Build {
-        file: String,
+        file: Option<String>,
         release: bool,
         linker: Option<String>,
         target: Option<String>,
     },
     Check {
-        file: String,
+        file: Option<String>,
         release: bool,
         linker: Option<String>,
         target: Option<String>,
@@ -97,7 +105,7 @@ pub fn run() -> Result<()> {
     match parse_args(&args)? {
         Some(command) => dispatch(command),
         None => dispatch(Commands::Build {
-            file: DEFAULT_MAKEFILE.to_string(),
+            file: None,
             release: false,
             linker: None,
             target: None,
@@ -112,13 +120,23 @@ fn dispatch(command: Commands) -> Result<()> {
             release,
             linker,
             target,
-        } => run_build(&file, release, linker.as_deref(), target.as_deref()),
+        } => run_build(
+            file.as_deref(),
+            release,
+            linker.as_deref(),
+            target.as_deref(),
+        ),
         Commands::Check {
             file,
             release,
             linker,
             target,
-        } => run_check(&file, release, linker.as_deref(), target.as_deref()),
+        } => run_check(
+            file.as_deref(),
+            release,
+            linker.as_deref(),
+            target.as_deref(),
+        ),
         Commands::CleanCache => run_clean_cache(),
         Commands::FromCargo {
             output,
@@ -153,7 +171,7 @@ fn parse_args(args: &[String]) -> Result<Option<Commands>> {
 }
 
 fn parse_build(args: &[String]) -> Result<Commands> {
-    let mut file = DEFAULT_MAKEFILE.to_string();
+    let mut file = None;
     let mut release = false;
     let mut linker = None;
     let mut target = None;
@@ -161,7 +179,7 @@ fn parse_build(args: &[String]) -> Result<Commands> {
     while index < args.len() {
         let argument = args[index].as_str();
         match argument {
-            "-f" | "--file" => file = take_value(args, &mut index, "--file")?,
+            "-f" | "--file" => file = Some(take_value(args, &mut index, "--file")?),
             "--release" => release = true,
             "--linker" => linker = Some(take_value(args, &mut index, "--linker")?),
             "--target" => target = Some(take_value(args, &mut index, "--target")?),
@@ -169,7 +187,9 @@ fn parse_build(args: &[String]) -> Result<Commands> {
                 print!("{BUILD_HELP}");
                 std::process::exit(0);
             }
-            _ if argument.starts_with("--file=") => file = argument["--file=".len()..].to_string(),
+            _ if argument.starts_with("--file=") => {
+                file = Some(argument["--file=".len()..].to_string())
+            }
             _ if argument.starts_with("--linker=") => {
                 linker = Some(argument["--linker=".len()..].to_string())
             }
@@ -189,7 +209,7 @@ fn parse_build(args: &[String]) -> Result<Commands> {
 }
 
 fn parse_check(args: &[String]) -> Result<Commands> {
-    let mut file = DEFAULT_MAKEFILE.to_string();
+    let mut file = None;
     let mut release = false;
     let mut linker = None;
     let mut target = None;
@@ -197,7 +217,7 @@ fn parse_check(args: &[String]) -> Result<Commands> {
     while index < args.len() {
         let argument = args[index].as_str();
         match argument {
-            "-f" | "--file" => file = take_value(args, &mut index, "--file")?,
+            "-f" | "--file" => file = Some(take_value(args, &mut index, "--file")?),
             "--release" => release = true,
             "--linker" => linker = Some(take_value(args, &mut index, "--linker")?),
             "--target" => target = Some(take_value(args, &mut index, "--target")?),
@@ -205,7 +225,9 @@ fn parse_check(args: &[String]) -> Result<Commands> {
                 print!("{CHECK_HELP}");
                 std::process::exit(0);
             }
-            _ if argument.starts_with("--file=") => file = argument["--file=".len()..].to_string(),
+            _ if argument.starts_with("--file=") => {
+                file = Some(argument["--file=".len()..].to_string())
+            }
             _ if argument.starts_with("--linker=") => {
                 linker = Some(argument["--linker=".len()..].to_string())
             }
@@ -273,6 +295,22 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String> 
         .ok_or_else(|| anyhow!("missing value for {flag}"))
 }
 
+fn resolve_build_file(explicit: Option<&str>) -> Result<String> {
+    match explicit {
+        Some(file) => Ok(file.to_string()),
+        None => discover_build_file_in(Path::new(".")),
+    }
+}
+
+fn discover_build_file_in(directory: &Path) -> Result<String> {
+    for candidate in BUILD_FILE_CANDIDATES {
+        if directory.join(candidate).is_file() {
+            return Ok(candidate.to_string());
+        }
+    }
+    bail!("No RMake build file found. (Looked for: RMakefile, RMakeLists.txt, RMake.toml)")
+}
+
 /// Profile selected by the `--release` flag.
 fn profile_flag(release: bool) -> &'static str {
     if release {
@@ -332,9 +370,14 @@ fn register_fetched_crate(
     });
 }
 
-fn run_build(file: &str, release: bool, linker: Option<&str>, target: Option<&str>) -> Result<()> {
-    let content = std::fs::read_to_string(file)?;
-    let mut rmakefile = parser::parse(&content)?;
+fn run_build(
+    file: Option<&str>,
+    release: bool,
+    linker: Option<&str>,
+    target: Option<&str>,
+) -> Result<()> {
+    let file = resolve_build_file(file)?;
+    let mut rmakefile = parser::parse_file(&file)?;
 
     // Fetch any crates declared with fetch_crate() and register them as
     // library targets so they can be linked via target_link_crates.
@@ -412,9 +455,14 @@ fn run_build(file: &str, release: bool, linker: Option<&str>, target: Option<&st
     Ok(())
 }
 
-fn run_check(file: &str, release: bool, linker: Option<&str>, target: Option<&str>) -> Result<()> {
-    let content = std::fs::read_to_string(file)?;
-    let mut rmakefile = parser::parse(&content)?;
+fn run_check(
+    file: Option<&str>,
+    release: bool,
+    linker: Option<&str>,
+    target: Option<&str>,
+) -> Result<()> {
+    let file = resolve_build_file(file)?;
+    let mut rmakefile = parser::parse_file(&file)?;
 
     // Fetch crates so references to them resolve during preflight.
     let fetcher = fetcher::Fetcher::new()?;
@@ -514,7 +562,7 @@ mod tests {
                 linker,
                 target,
             } => {
-                assert_eq!(file, "Build.file");
+                assert_eq!(file.as_deref(), Some("Build.file"));
                 assert!(release);
                 assert!(linker.is_none());
                 assert_eq!(target.as_deref(), Some("wasm32-unknown-unknown"));
@@ -540,7 +588,7 @@ mod tests {
                 target,
                 ..
             } => {
-                assert_eq!(file, "Custom");
+                assert_eq!(file.as_deref(), Some("Custom"));
                 assert_eq!(linker.as_deref(), Some("mold"));
                 assert_eq!(target.as_deref(), Some("x86_64-unknown-linux-gnu"));
             }
@@ -587,5 +635,128 @@ mod tests {
         assert!(parse_args(&args(&["build", "--bogus"])).is_err());
         assert!(parse_args(&args(&["build", "--file"])).is_err());
         assert!(parse_args(&args(&["from-cargo", "--output"])).is_err());
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rmake-cli-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn rmake_binary() -> PathBuf {
+        let current = std::env::current_exe().unwrap();
+        let dir = current.parent().unwrap();
+        let name = if cfg!(windows) { "rmake.exe" } else { "rmake" };
+        let candidate = dir.join(name);
+        assert!(
+            candidate.is_file(),
+            "expected {} to exist; run ./bootstrap.sh --test",
+            candidate.display()
+        );
+        candidate
+    }
+
+    fn run_rmake_build(directory: &Path) -> std::process::Output {
+        Command::new(rmake_binary())
+            .arg("build")
+            .current_dir(directory)
+            .env("RMAKE_CACHE_DIR", directory.join("cache"))
+            .output()
+            .unwrap()
+    }
+
+    fn assert_binary_exists(directory: &Path, name: &str) {
+        let candidates = [directory.join(name), directory.join(format!("{name}.exe"))];
+        assert!(
+            candidates.iter().any(|path| path.is_file()),
+            "missing {name} binary in {}",
+            directory.display()
+        );
+    }
+
+    #[test]
+    fn discovers_build_files_in_priority_order() {
+        let dir = test_dir("discover-priority");
+        for name in [
+            "rmakelists.txt",
+            "rmakefile",
+            "RMake.toml",
+            "RMakeLists.txt",
+        ] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        assert_eq!(discover_build_file_in(&dir).unwrap(), "RMakeLists.txt");
+        std::fs::write(dir.join("RMakefile"), "").unwrap();
+        assert_eq!(discover_build_file_in(&dir).unwrap(), "RMakefile");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_reports_the_expected_names() {
+        let dir = test_dir("discover-empty");
+        let error = discover_build_file_in(&dir).unwrap_err().to_string();
+        assert!(error.contains(
+            "No RMake build file found. (Looked for: RMakefile, RMakeLists.txt, RMake.toml)"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_project_with_only_rmakelists_txt() {
+        let dir = test_dir("only-rmakelists");
+        std::fs::write(
+            dir.join("RMakeLists.txt"),
+            "project(auto_lists EDITION 2021)\nadd_rust_executable(auto_lists SOURCES src/main.rs)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let output = run_rmake_build(&dir);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_binary_exists(&dir, "auto_lists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_project_with_only_rmake_toml() {
+        let dir = test_dir("only-rmake-toml");
+        std::fs::write(
+            dir.join("RMake.toml"),
+            "[project]\nname = \"auto_toml\"\nedition = \"2021\"\n\n[[bin]]\nname = \"auto_toml\"\nsources = [\"src/main.rs\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let output = run_rmake_build(&dir);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_binary_exists(&dir, "auto_toml");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_missing_build_file() {
+        let dir = test_dir("no-build-file");
+        let output = run_rmake_build(&dir);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(
+                "No RMake build file found. (Looked for: RMakefile, RMakeLists.txt, RMake.toml)"
+            ),
+            "stderr: {stderr}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,7 +5,9 @@
   "fileTypes": [
     "RMakefile",
     "RMakeLists.txt",
-    "rmake"
+    "rmake",
+    "rmakefile",
+    "rmakelists.txt"
   ],
   "patterns": [
     {

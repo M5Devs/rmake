@@ -15,7 +15,7 @@ mod toml;
 
 fn main() {
     if let Err(err) = cli::run() {
-        eprintln!("error: {err}");
+        eprintln!("Error: {err}");
         std::process::exit(1);
     }
 }

@@ -36,6 +36,13 @@ impl Value {
         }
     }
 
+    pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
+        match self {
+            Value::Array(values) => Some(values),
+            _ => None,
+        }
+    }
+
     pub fn as_table(&self) -> Option<&Table> {
         match self {
             Value::Table(table) => Some(table),
@@ -59,7 +66,7 @@ pub fn from_str(content: &str) -> Result<Value> {
     let lines: Vec<&str> = content.lines().collect();
     let mut root = Table::new();
     let mut section: Vec<String> = Vec::new();
-    let mut ignore = false;
+    let mut array_section = false;
     let mut index = 0;
 
     while index < lines.len() {
@@ -70,12 +77,14 @@ pub fn from_str(content: &str) -> Result<Value> {
         }
         if line.starts_with('[') {
             let (parsed, is_array) = parse_section_header(line)?;
-            ignore = is_array;
-            section = if is_array { Vec::new() } else { parsed };
-            index += 1;
-            continue;
-        }
-        if ignore {
+            if is_array {
+                push_array_table(&mut root, &parsed)?;
+                section = parsed;
+                array_section = true;
+            } else {
+                section = parsed;
+                array_section = false;
+            }
             index += 1;
             continue;
         }
@@ -94,7 +103,11 @@ pub fn from_str(content: &str) -> Result<Value> {
         }
 
         let value = parse_value(&value_text)?;
-        insert_path(&mut root, &section, key, value)?;
+        if array_section {
+            insert_into_last_array_table(&mut root, &section, key, value)?;
+        } else {
+            insert_path(&mut root, &section, key, value)?;
+        }
         index += 1;
     }
 
@@ -141,6 +154,58 @@ fn insert_path(root: &mut Table, section: &[String], key: &str, value: Value) ->
     }
     current.insert(last.clone(), value);
     Ok(())
+}
+
+fn push_array_table(root: &mut Table, section: &[String]) -> Result<()> {
+    let (last, parents) = section
+        .split_last()
+        .ok_or_else(|| anyhow!("empty array table section"))?;
+    let mut current = root;
+    for part in parents {
+        let entry = current
+            .entry(part.clone())
+            .or_insert_with(|| Value::Table(Table::new()));
+        current = entry
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`{part}` is not a table"))?;
+    }
+    let entry = current
+        .entry(last.clone())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    match entry {
+        Value::Array(values) => values.push(Value::Table(Table::new())),
+        _ => bail!("`{last}` is not an array of tables"),
+    }
+    Ok(())
+}
+
+fn insert_into_last_array_table(
+    root: &mut Table,
+    section: &[String],
+    key: &str,
+    value: Value,
+) -> Result<()> {
+    let (last, parents) = section
+        .split_last()
+        .ok_or_else(|| anyhow!("empty array table section"))?;
+    let mut current = root;
+    for part in parents {
+        let entry = current
+            .entry(part.clone())
+            .or_insert_with(|| Value::Table(Table::new()));
+        current = entry
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`{part}` is not a table"))?;
+    }
+    let values = current
+        .get_mut(last)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| anyhow!("`{last}` is not an array of tables"))?;
+    let table = values
+        .last_mut()
+        .and_then(Value::as_table_mut)
+        .ok_or_else(|| anyhow!("`{last}` has no table"))?;
+    insert_path(table, &[], key, value)
 }
 
 fn split_dotted(input: &str) -> Result<Vec<String>> {
@@ -480,17 +545,24 @@ default-features = false
     }
 
     #[test]
-    fn ignores_array_tables_and_other_sections() {
+    fn parses_array_tables_and_ignores_other_sections() {
         let manifest = "\
 [[bin]]
 name = \"tool\"
-path = \"src/bin/tool.rs\"
+sources = [\"src/bin/tool.rs\"]
+
+[[bin]]
+name = \"other\"
+sources = [\"src/bin/other.rs\"]
 
 [target.'cfg(unix)'.dependencies]
 libc = \"0.2\"
 ";
         let value = from_str(manifest).unwrap();
-        assert!(value.get("bin").is_none());
+        let bins = value.get("bin").and_then(Value::as_array).unwrap();
+        assert_eq!(bins.len(), 2);
+        assert_eq!(bins[0].get("name").and_then(Value::as_str), Some("tool"));
+        assert_eq!(bins[1].get("name").and_then(Value::as_str), Some("other"));
         assert!(value.get("dependencies").is_none());
     }
 
