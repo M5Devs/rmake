@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.4.0" src="https://img.shields.io/badge/version-0.4.0-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.4.1" src="https://img.shields.io/badge/version-0.4.1-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -121,7 +121,7 @@ reported as comments so nothing silently disappears.
 | Multi-project Global Artifact Cache | ❌ No (Recompiles per project) | ✅ Yes (`~/.rmake/cache/`) |
 | Pre-flight Syntax/Type Fast Fail | ❌ No | ✅ Yes (`rustc --emit=metadata`) |
 | Native C/C++ FFI without build.rs | ❌ Clunky `build.rs` + `cc` crate | ✅ Native (`add_c_library`, etc.) |
-| Cross-Platform Targets | Requires wrappers / Docker | ✅ Built-in (`--target wasm32...`) |
+| Cross-Platform Targets | Requires wrappers / Docker | ✅ Built-in (`--target` + host proc-macro split) |
 | Instant Migration from Cargo | N/A | ✅ `rmake from-cargo` |
 
 ---
@@ -324,6 +324,16 @@ add_rust_library(math_lib SOURCES src/math.rs)
 add_rust_executable(calc SOURCES src/main.rs)
 target_link_crates(calc PRIVATE math_lib)
 ```
+
+### Proc-macros and cross-compilation
+
+When `--target` is set, RMake partitions the DAG into host and target halves.
+Every `proc-macro` library, plus everything it transitively links to, is built
+for the host under `host/` without `--target`. The final target still receives
+`--target <triple>` and loads those host artifacts with `--extern`, so a
+proc-macro compiled for the build machine can be used while producing a
+WebAssembly, embedded, or foreign-OS binary. In `RMake.toml`, declare one with
+`crate-type = "proc-macro"`.
 
 ### Native tests
 

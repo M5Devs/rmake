@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.4.1";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",

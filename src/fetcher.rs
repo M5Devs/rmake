@@ -133,7 +133,7 @@ impl Fetcher {
             .args([
                 "-fsSL",
                 "-H",
-                "User-Agent: rmake/0.4.0 (https://github.com/M5Devs/rmake)",
+                "User-Agent: rmake/0.4.1 (https://github.com/M5Devs/rmake)",
                 &url,
             ])
             .output()

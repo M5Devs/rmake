@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -35,11 +35,17 @@ const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0";
 ///
 /// One `build` edge is emitted per library and executable target.
 ///
-/// Libraries are compiled with `--crate-type rlib` producing `lib<name>.rlib`.
+/// Rust libraries compile to `lib<name>.rlib`, except `proc-macro` libraries
+/// (platform dynamic library) and `cdylib` libraries (`<name>.wasm` on
+/// WebAssembly targets, `lib<name>.so` otherwise).
 /// When a target links against another target via `target_link_crates`, the
 /// dependent edge lists the library artifact as an order-only dependency (so
-/// ninja rebuilds it first and tracks changes) and passes `--extern` plus `-L .`
-/// to rustc so the crate resolves.
+/// ninja rebuilds it first and tracks changes) and passes `--extern` plus the
+/// appropriate `-L` directory to rustc so the crate resolves.
+///
+/// When `target` is a cross-compilation triple, proc-macro libraries and their
+/// transitive dependencies are emitted under `host/` and compiled without
+/// `--target`; the requested target links against those host artifacts.
 ///
 /// C/C++ libraries are compiled with `gcc`/`g++` and archived with `ar`
 /// producing `lib<name>.a`. Each source file compiles to an object file
@@ -67,13 +73,8 @@ pub fn generate(
     let edition = edition(rmakefile);
     let profile_flags = if release { RELEASE_FLAGS } else { DEBUG_FLAGS };
 
-    // Names of targets this RMakefile builds. Used to distinguish freshly
-    // built libraries from pre-built externs discovered in the project root.
-    let rust_lib_names: HashSet<&str> = rmakefile
-        .libraries
-        .iter()
-        .map(|library| library.name.as_str())
-        .collect();
+    // Names of C/C++ targets this RMakefile builds. Used to distinguish
+    // native archives from pre-built externs discovered in the project root.
     let mut c_lib_names: HashSet<&str> = HashSet::new();
     for cl in &rmakefile.c_libraries {
         c_lib_names.insert(cl.name.as_str());
@@ -100,6 +101,32 @@ pub fn generate(
         deps.sort();
         deps.dedup();
     }
+
+    // Cross-compilation host/target split. Proc-macros and everything they
+    // transitively link to must be built for the host, while the final target
+    // is built for the requested triple.
+    let host_set = if target.is_some() {
+        collect_host_deps(rmakefile, &link_deps)
+    } else {
+        HashSet::new()
+    };
+    let library_outputs: HashMap<String, String> = rmakefile
+        .libraries
+        .iter()
+        .map(|library| {
+            let output = if host_set.contains(&library.name) {
+                host_library_output(library)
+            } else {
+                library_output(library, target)
+            };
+            (library.name.clone(), output)
+        })
+        .collect();
+    let host_outputs: HashMap<String, String> = library_outputs
+        .iter()
+        .filter(|(name, _)| host_set.contains(*name))
+        .map(|(name, output)| (name.clone(), output.clone()))
+        .collect();
 
     // Merge include directories per target.
     let mut include_dirs: HashMap<String, Vec<String>> = HashMap::new();
@@ -221,13 +248,9 @@ pub fn generate(
             })
             .map(|s| s.as_str())
             .collect();
-        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &rust_lib_names);
-        let extern_flags = extern_flags(&rust_deps);
-        let lib_path_flag = if rust_deps.is_empty() {
-            String::new()
-        } else {
-            "-L .".to_string()
-        };
+        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &library_outputs);
+        let extern_flags = extern_flags(&rust_deps, &library_outputs);
+        let lib_path_flag = lib_path_flags(&rust_deps, &host_outputs);
         let mut flags: Vec<String> = vec![
             format!("--edition {}", edition),
             profile_flags.to_string(),
@@ -236,8 +259,8 @@ pub fn generate(
             extern_flags,
             lib_path_flag,
         ];
-        if let Some(triple) = target {
-            flags.push(format!("--target {triple}"));
+        if let Some(target_flag) = rustc_target_flag(target, &library.name, &host_set) {
+            flags.push(target_flag);
         }
         // Proc-macro crates need the `proc_macro` compiler plugin available.
         if library.crate_type == "proc-macro" {
@@ -259,7 +282,7 @@ pub fn generate(
         writeln!(
             out,
             "build {}: rustc {}{}",
-            library_output(library, target),
+            library_output_for(library, target, &host_outputs),
             library.sources.join(" "),
             order_only
         )?;
@@ -278,21 +301,17 @@ pub fn generate(
             })
             .map(|s| s.as_str())
             .collect();
-        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &rust_lib_names);
-        let extern_flags = extern_flags(&rust_deps);
-        let lib_path_flag = if rust_deps.is_empty() {
-            String::new()
-        } else {
-            "-L .".to_string()
-        };
+        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &library_outputs);
+        let extern_flags = extern_flags(&rust_deps, &library_outputs);
+        let lib_path_flag = lib_path_flags(&rust_deps, &host_outputs);
         let mut flags: Vec<String> = vec![
             format!("--edition {}", edition),
             profile_flags.to_string(),
             extern_flags,
             lib_path_flag,
         ];
-        if let Some(triple) = target {
-            flags.push(format!("--target {triple}"));
+        if let Some(target_flag) = rustc_target_flag(target, &executable.name, &host_set) {
+            flags.push(target_flag);
         }
         // A per-target linker (set_target_linker) takes precedence over the
         // CLI-supplied linker.
@@ -335,13 +354,9 @@ pub fn generate(
             })
             .map(|s| s.as_str())
             .collect();
-        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &rust_lib_names);
-        let extern_flags = extern_flags(&rust_deps);
-        let lib_path_flag = if rust_deps.is_empty() {
-            String::new()
-        } else {
-            "-L .".to_string()
-        };
+        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &library_outputs);
+        let extern_flags = extern_flags(&rust_deps, &library_outputs);
+        let lib_path_flag = lib_path_flags(&rust_deps, &host_outputs);
         let mut flags: Vec<String> = vec![
             format!("--edition {}", edition),
             profile_flags.to_string(),
@@ -349,8 +364,8 @@ pub fn generate(
             extern_flags,
             lib_path_flag,
         ];
-        if let Some(triple) = target {
-            flags.push(format!("--target {triple}"));
+        if let Some(target_flag) = rustc_target_flag(target, &test.name, &host_set) {
+            flags.push(target_flag);
         }
         let effective_linker = target_linker(&test.name, rmakefile).or(linker);
         if let Some(linker_name) = effective_linker {
@@ -389,9 +404,17 @@ pub fn generate(
         .iter()
         .find(|library| library.crate_type == "cdylib")
     {
-        writeln!(out, "default {}", library_output(cdylib, target))?;
+        writeln!(
+            out,
+            "default {}",
+            library_output_for(cdylib, target, &host_outputs)
+        )?;
     } else if let Some(first) = rmakefile.libraries.first() {
-        writeln!(out, "default {}", library_output(first, target))?;
+        writeln!(
+            out,
+            "default {}",
+            library_output_for(first, target, &host_outputs)
+        )?;
     } else if let Some(first) = rmakefile.c_libraries.first() {
         writeln!(out, "default lib{}.a", first.name)?;
     } else if let Some(first) = rmakefile.cpp_libraries.first() {
@@ -403,8 +426,10 @@ pub fn generate(
 
 /// Output file name for a Rust library target.
 ///
-/// `rlib`/`proc-macro` targets produce `lib<name>.rlib`. `cdylib` targets
-/// produce `<name>.wasm` on WebAssembly targets and `lib<name>.so` otherwise.
+/// `rlib` targets produce `lib<name>.rlib`; `proc-macro` targets produce a
+/// platform dynamic library (`lib<name>.so`, `.dylib`, or `.dll`); `cdylib`
+/// targets produce `<name>.wasm` on WebAssembly targets and `lib<name>.so`
+/// otherwise.
 fn library_output(library: &crate::parser::RustLibrary, target: Option<&str>) -> String {
     if library.crate_type == "cdylib" {
         if target.is_some_and(|triple| triple.starts_with("wasm32")) {
@@ -412,6 +437,8 @@ fn library_output(library: &crate::parser::RustLibrary, target: Option<&str>) ->
         } else {
             format!("lib{}.so", library.name)
         }
+    } else if library.crate_type == "proc-macro" {
+        format!("lib{}.{}", library.name, host_proc_macro_ext())
     } else {
         format!("lib{}.rlib", library.name)
     }
@@ -589,14 +616,105 @@ fn target_linker<'a>(target: &str, rmakefile: &'a RMakefile) -> Option<&'a str> 
         .map(|linker| linker.linker.as_str())
 }
 
+/// Compute the transitive closure of host-only targets for cross-compilation.
+///
+/// Every proc-macro library is a host target. Any target linked to by a host
+/// target is also built for the host, because a proc-macro cannot depend on a
+/// crate compiled for the final target.
+pub(crate) fn collect_host_deps(
+    rmakefile: &RMakefile,
+    links: &HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let mut host_set = HashSet::new();
+    let mut queue = VecDeque::new();
+    for library in &rmakefile.libraries {
+        if library.crate_type == "proc-macro" && host_set.insert(library.name.clone()) {
+            queue.push_back(library.name.clone());
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        if let Some(dependencies) = links.get(&name) {
+            for dependency in dependencies {
+                if host_set.insert(dependency.clone()) {
+                    queue.push_back(dependency.clone());
+                }
+            }
+        }
+    }
+    host_set
+}
+
+/// Extension used by rustc for a host proc-macro dynamic library.
+pub(crate) fn host_proc_macro_ext() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "dylib"
+    } else if cfg!(windows) {
+        "dll"
+    } else {
+        "so"
+    }
+}
+
+/// Output path for a Rust library compiled for the host.
+fn host_library_output(library: &crate::parser::RustLibrary) -> String {
+    if library.crate_type == "proc-macro" {
+        format!("host/lib{}.{}", library.name, host_proc_macro_ext())
+    } else if library.crate_type == "cdylib" {
+        format!("host/lib{}.{}", library.name, host_proc_macro_ext())
+    } else {
+        format!("host/lib{}.rlib", library.name)
+    }
+}
+
+/// Resolve a library's output path, preferring the host path when the library
+/// belongs to the host dependency closure.
+fn library_output_for(
+    library: &crate::parser::RustLibrary,
+    target: Option<&str>,
+    host_outputs: &HashMap<String, String>,
+) -> String {
+    host_outputs
+        .get(&library.name)
+        .cloned()
+        .unwrap_or_else(|| library_output(library, target))
+}
+
+/// The `--target` flag for a Rust target, unless it is a host target.
+fn rustc_target_flag(
+    target: Option<&str>,
+    name: &str,
+    host_set: &HashSet<String>,
+) -> Option<String> {
+    if host_set.contains(name) {
+        None
+    } else {
+        target.map(|triple| format!("--target {triple}"))
+    }
+}
+
+/// `-L` directories needed to resolve the target's Rust dependencies.
+fn lib_path_flags(rust_deps: &[&str], host_outputs: &HashMap<String, String>) -> String {
+    let mut dirs = Vec::new();
+    if rust_deps.iter().any(|dep| !host_outputs.contains_key(*dep)) {
+        dirs.push("-L .");
+    }
+    if rust_deps.iter().any(|dep| host_outputs.contains_key(*dep)) {
+        dirs.push("-L host");
+    }
+    dirs.join(" ")
+}
+
 /// Flags that make each dependency crate available to rustc.
 ///
-/// Pre-built externs may be `.rlib` or `.so`/`.dylib` (proc-macro) files. When
-/// the artifact is not present yet (it is being built by this run), fall back
-/// to the conventional `lib<name>.rlib` name.
-fn extern_flags(deps: &[&str]) -> String {
+/// Host dependencies use their `host/` artifact so a cross-compiled target can
+/// still load proc-macros and host rlibs. Pre-built externs may be `.rlib` or
+/// `.so`/`.dylib` (proc-macro) files.
+fn extern_flags(deps: &[&str], library_outputs: &HashMap<String, String>) -> String {
     deps.iter()
         .map(|dep| {
+            if let Some(path) = library_outputs.get(*dep) {
+                return format!("--extern {dep}={path}");
+            }
             let candidates = [
                 format!("lib{dep}.rlib"),
                 format!("lib{dep}.so"),
@@ -617,22 +735,23 @@ fn extern_flags(deps: &[&str]) -> String {
 /// and ninja builds libraries before dependents, without passing the rlib as a
 /// rustc source input.
 ///
-/// Only targets declared in this RMakefile become order-only inputs; pre-built
-/// externs (files already on disk) are not built by ninja.
+/// Host dependencies use their `host/` artifact. Only targets declared in this
+/// RMakefile become order-only inputs; pre-built externs (files already on
+/// disk) are not built by ninja.
 /// `c_lib_names` is the set of C/C++ library names (which produce `.a` files
 /// instead of `.rlib` files).
 fn order_only_inputs(
     deps: &[&str],
     c_lib_names: &HashSet<&str>,
-    rust_lib_names: &HashSet<&str>,
+    library_outputs: &HashMap<String, String>,
 ) -> String {
     let parts: Vec<String> = deps
         .iter()
         .filter_map(|dep| {
-            if c_lib_names.contains(dep) {
+            if let Some(path) = library_outputs.get(*dep) {
+                Some(path.clone())
+            } else if c_lib_names.contains(dep) {
                 Some(format!("lib{}.a", dep))
-            } else if rust_lib_names.contains(dep) {
-                Some(format!("lib{}.rlib", dep))
             } else {
                 None
             }
@@ -1004,5 +1123,224 @@ mod tests {
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("cflags = -I/usr/include"));
         assert!(ninja.contains("-L/usr/lib -lz"));
+    }
+
+    fn host_split_makefile() -> RMakefile {
+        RMakefile {
+            project: Some(crate::parser::Project {
+                name: "host_split".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![],
+            libraries: vec![
+                crate::parser::RustLibrary {
+                    name: "unicode_helper".into(),
+                    sources: vec!["src/unicode_helper.rs".into()],
+                    crate_type: "rlib".into(),
+                },
+                crate::parser::RustLibrary {
+                    name: "my_derive".into(),
+                    sources: vec!["src/my_derive.rs".into()],
+                    crate_type: "proc-macro".into(),
+                },
+                crate::parser::RustLibrary {
+                    name: "my_app".into(),
+                    sources: vec!["src/my_app.rs".into()],
+                    crate_type: "cdylib".into(),
+                },
+            ],
+            tests: vec![],
+            c_libraries: vec![],
+            cpp_libraries: vec![],
+            links: vec![
+                crate::parser::LinkCrates {
+                    target: "my_derive".into(),
+                    dependencies: vec!["unicode_helper".into()],
+                },
+                crate::parser::LinkCrates {
+                    target: "my_app".into(),
+                    dependencies: vec!["my_derive".into()],
+                },
+            ],
+            compile_options: vec![],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
+        }
+    }
+
+    fn build_block<'a>(ninja: &'a str, line: &str) -> &'a str {
+        let start = ninja
+            .find(line)
+            .unwrap_or_else(|| panic!("missing build line: {line}\n{ninja}"));
+        let rest = &ninja[start..];
+        let end = rest.find("\n\n").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn collect_host_deps_includes_transitive_links() {
+        let makefile = host_split_makefile();
+        let mut links = HashMap::new();
+        links.insert("my_derive".to_string(), vec!["unicode_helper".to_string()]);
+        links.insert("my_app".to_string(), vec!["my_derive".to_string()]);
+        let host = collect_host_deps(&makefile, &links);
+        assert!(host.contains("my_derive"));
+        assert!(host.contains("unicode_helper"));
+        assert!(!host.contains("my_app"));
+    }
+
+    #[test]
+    fn native_proc_macro_uses_dynamic_library_output() {
+        let makefile = host_split_makefile();
+        let ninja = generate(&makefile, false, None, None).unwrap();
+        let ext = host_proc_macro_ext();
+        assert!(ninja.contains(&format!("build libmy_derive.{ext}: rustc")));
+        assert!(ninja.contains(&format!("--extern my_derive=libmy_derive.{ext}")));
+        assert!(ninja.contains("build libmy_app.so: rustc"));
+    }
+
+    #[test]
+    fn cross_compilation_partitions_proc_macro_host_deps() {
+        let makefile = host_split_makefile();
+        let ninja = generate(&makefile, false, None, Some("wasm32-unknown-unknown")).unwrap();
+
+        let helper = build_block(&ninja, "build host/libunicode_helper.rlib: rustc");
+        assert!(helper.contains("src/unicode_helper.rs"));
+        assert!(!helper.contains("--target"));
+
+        let ext = host_proc_macro_ext();
+        let derive_line = format!(
+            "build host/libmy_derive.{ext}: rustc src/my_derive.rs || host/libunicode_helper.rlib"
+        );
+        let derive = build_block(&ninja, &derive_line);
+        assert!(!derive.contains("--target"));
+        assert!(derive.contains("--extern unicode_helper=host/libunicode_helper.rlib"));
+
+        let app_line = format!("build my_app.wasm: rustc src/my_app.rs || host/libmy_derive.{ext}");
+        let app = build_block(&ninja, &app_line);
+        assert!(app.contains("--target wasm32-unknown-unknown"));
+        assert!(app.contains(&format!("--extern my_derive=host/libmy_derive.{ext}")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_compiled_host_split_builds_with_ninja() {
+        if std::process::Command::new("ninja")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: ninja is not installed");
+            return;
+        }
+        let host = std::process::Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .ok()
+            .and_then(|output| {
+                String::from_utf8(output.stdout).ok().and_then(|stdout| {
+                    stdout
+                        .lines()
+                        .find_map(|line| line.strip_prefix("host: ").map(str::to_string))
+                })
+            })
+            .expect("rustc -vV should report a host triple");
+
+        let dir = std::env::temp_dir().join(format!("rmake-host-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/unicode_helper.rs"),
+            "pub fn helper() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/my_derive.rs"),
+            "extern crate proc_macro;\n\
+             use proc_macro::TokenStream;\n\
+             #[proc_macro]\n\
+             pub fn make_answer(_input: TokenStream) -> TokenStream {\n\
+                 let value = unicode_helper::helper();\n\
+                 format!(\"pub fn answer() -> u32 {{ {value} }}\").parse().unwrap()\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/my_app.rs"),
+            "extern crate my_derive;\n\
+             my_derive::make_answer!();\n\
+             #[no_mangle]\n\
+             pub extern \"C\" fn exported() -> u32 { answer() }\n",
+        )
+        .unwrap();
+
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "host_split".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![],
+            libraries: vec![
+                crate::parser::RustLibrary {
+                    name: "unicode_helper".into(),
+                    sources: vec!["src/unicode_helper.rs".into()],
+                    crate_type: "rlib".into(),
+                },
+                crate::parser::RustLibrary {
+                    name: "my_derive".into(),
+                    sources: vec!["src/my_derive.rs".into()],
+                    crate_type: "proc-macro".into(),
+                },
+                crate::parser::RustLibrary {
+                    name: "my_app".into(),
+                    sources: vec!["src/my_app.rs".into()],
+                    crate_type: "cdylib".into(),
+                },
+            ],
+            tests: vec![],
+            c_libraries: vec![],
+            cpp_libraries: vec![],
+            links: vec![
+                crate::parser::LinkCrates {
+                    target: "my_derive".into(),
+                    dependencies: vec!["unicode_helper".into()],
+                },
+                crate::parser::LinkCrates {
+                    target: "my_app".into(),
+                    dependencies: vec!["my_derive".into()],
+                },
+            ],
+            compile_options: vec![],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
+        };
+        let ninja = generate(&makefile, false, None, Some(&host)).unwrap();
+        std::fs::write(dir.join("build.ninja"), ninja).unwrap();
+
+        let output = std::process::Command::new("ninja")
+            .arg("-v")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ninja failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(dir.join("host/libunicode_helper.rlib").is_file());
+        assert!(dir
+            .join(format!("host/libmy_derive.{}", host_proc_macro_ext()))
+            .is_file());
+        assert!(dir.join("libmy_app.so").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

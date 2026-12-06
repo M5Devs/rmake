@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+use crate::generator;
 use crate::parser;
 
 const DEFAULT_EDITION: &str = "2021";
@@ -34,6 +35,7 @@ struct PreflightContext<'a> {
     targets: &'a [TargetSpec],
     name_to_idx: &'a HashMap<&'a str, usize>,
     link_deps: &'a HashMap<String, Vec<String>>,
+    host_set: &'a HashSet<String>,
     rmakefile: &'a parser::RMakefile,
     edition: &'a str,
     profile_flags: &'a str,
@@ -44,8 +46,9 @@ struct PreflightContext<'a> {
     tmp_dir: &'a Path,
 }
 
-/// Run `rustc --emit=metadata` on every target to catch syntax and type
-/// errors instantly, before invoking ninja.
+/// Run rustc checks on every target to catch syntax and type errors instantly,
+/// before invoking ninja. Cross targets use `--emit=metadata`; host targets
+/// emit linkable artifacts because proc-macros must be loaded by rustc.
 ///
 /// Targets are grouped into dependency layers. Every target in a layer has no
 /// dependency on another target in the same layer, so the whole layer is
@@ -133,11 +136,13 @@ pub fn preflight(
         deps.dedup();
     }
 
+    let host_set = generator::collect_host_deps(rmakefile, &link_deps);
     let layers = plan_layers(targets.len(), &link_deps, &name_to_idx)?;
     let context = PreflightContext {
         targets: &targets,
         name_to_idx: &name_to_idx,
         link_deps: &link_deps,
+        host_set: &host_set,
         rmakefile,
         edition,
         profile_flags,
@@ -247,11 +252,15 @@ fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
         // crates (rlib path from extern_libs).
         if let Some(&dep_idx) = context.name_to_idx.get(dep.as_str()) {
             let dep_kind = context.targets[dep_idx].1;
-            extern_args.push(format!(
-                "{}={}",
-                dep,
-                metadata_path(context.tmp_dir, dep, dep_kind).display()
-            ));
+            let dep_crate_type = context.targets[dep_idx].3.as_str();
+            let dep_is_host =
+                context.host_set.contains(dep.as_str()) || dep_crate_type == "proc-macro";
+            let dep_path = if dep_is_host {
+                host_artifact_path(context.tmp_dir, dep, dep_kind, dep_crate_type)
+            } else {
+                metadata_path(context.tmp_dir, dep, dep_kind)
+            };
+            extern_args.push(format!("{}={}", dep, dep_path.display()));
         } else if context.extern_libs.iter().any(|(n, _)| n == dep) {
             extern_args.push(dep.clone());
         }
@@ -278,6 +287,11 @@ fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
         .map(|linker| linker.linker.as_str())
         .or(context.linker);
 
+    // Host targets are checked with the native toolchain; everything else
+    // follows the requested cross-compilation target.
+    let target = target_for_check(context.target, name, context.host_set);
+    let is_host = context.host_set.contains(name.as_str()) || crate_type == "proc-macro";
+
     run_metadata_check(
         context.edition,
         context.profile_flags,
@@ -288,10 +302,25 @@ fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
         &extern_args,
         compile_options,
         target_linker,
-        context.target,
+        target,
+        is_host,
         context.tmp_dir,
         context.extra_lib_dirs,
     )
+}
+
+/// Host targets are checked with the native toolchain; everything else follows
+/// the requested cross-compilation target.
+fn target_for_check<'a>(
+    target: Option<&'a str>,
+    name: &str,
+    host_set: &HashSet<String>,
+) -> Option<&'a str> {
+    if host_set.contains(name) {
+        None
+    } else {
+        target
+    }
 }
 
 /// Filesystem path where a target's metadata is emitted during preflight.
@@ -302,7 +331,23 @@ fn metadata_path(out_dir: &Path, name: &str, kind: TargetKind) -> PathBuf {
     }
 }
 
-/// Compile a single target's sources to metadata only.
+/// Host dependencies must be real artifacts: a proc-macro is a dynamic library
+/// that rustc loads, and its rlib dependencies need linkable object code.
+fn host_artifact_path(out_dir: &Path, name: &str, kind: TargetKind, crate_type: &str) -> PathBuf {
+    match kind {
+        TargetKind::Library => {
+            if crate_type == "proc-macro" || crate_type == "cdylib" {
+                out_dir.join(format!("lib{}.{}", name, generator::host_proc_macro_ext()))
+            } else {
+                out_dir.join(format!("lib{}.rlib", name))
+            }
+        }
+        TargetKind::Test | TargetKind::Executable => metadata_path(out_dir, name, kind),
+    }
+}
+
+/// Compile a single target. Host targets emit linkable artifacts because
+/// proc-macros are loaded by rustc; cross targets only need metadata.
 #[allow(clippy::too_many_arguments)]
 fn run_metadata_check(
     edition: &str,
@@ -315,6 +360,7 @@ fn run_metadata_check(
     compile_options: &[String],
     linker: Option<&str>,
     target: Option<&str>,
+    emit_link: bool,
     out_dir: &Path,
     extra_lib_dirs: &[PathBuf],
 ) -> Result<()> {
@@ -335,7 +381,14 @@ fn run_metadata_check(
     if matches!(kind, TargetKind::Test) {
         command.arg("--test");
     }
-    command.arg("--emit=metadata").arg("--out-dir").arg(out_dir);
+    command
+        .arg(if emit_link {
+            "--emit=link"
+        } else {
+            "--emit=metadata"
+        })
+        .arg("--out-dir")
+        .arg(out_dir);
     command.arg("--crate-name").arg(crate_name);
     if matches!(kind, TargetKind::Library) {
         command.arg("--crate-type").arg(crate_type);
@@ -531,6 +584,104 @@ mod tests {
         );
         assert!(preflight(&makefile, false, None, None, &[], &[], false).is_ok());
         assert!(preflight(&makefile, false, None, None, &[], &[], true).is_ok());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn host_targets_skip_cross_target_flag() {
+        let host_set: HashSet<String> = ["my_derive".to_string()].into_iter().collect();
+        assert_eq!(
+            target_for_check(Some("wasm32-unknown-unknown"), "my_derive", &host_set),
+            None
+        );
+        assert_eq!(
+            target_for_check(Some("wasm32-unknown-unknown"), "my_app", &host_set),
+            Some("wasm32-unknown-unknown")
+        );
+        assert_eq!(target_for_check(None, "my_app", &host_set), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_checks_host_targets_natively_for_cross_build() {
+        let probe = std::process::Command::new("rustc")
+            .args([
+                "--target",
+                "wasm32-unknown-unknown",
+                "--print",
+                "target-libdir",
+            ])
+            .output();
+        if !probe.is_ok_and(|output| output.status.success()) {
+            eprintln!("skipping: wasm32-unknown-unknown target is not installed");
+            return;
+        }
+
+        let tmp = test_dir("host-split");
+        let helper = tmp.join("unicode_helper.rs");
+        let derive = tmp.join("my_derive.rs");
+        let app = tmp.join("my_app.rs");
+        fs::write(&helper, "pub fn helper() -> u32 { 42 }\n").unwrap();
+        fs::write(
+            &derive,
+            "extern crate proc_macro;\n\
+             use proc_macro::TokenStream;\n\
+             #[proc_macro]\n\
+             pub fn make_answer(_input: TokenStream) -> TokenStream {\n\
+                 let value = unicode_helper::helper();\n\
+                 format!(\"pub fn answer() -> u32 {{ {value} }}\").parse().unwrap()\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            &app,
+            "extern crate my_derive;\n\
+             my_derive::make_answer!();\n\
+             #[no_mangle]\n\
+             pub extern \"C\" fn exported() -> u32 { answer() }\n",
+        )
+        .unwrap();
+
+        let makefile = makefile(
+            vec![],
+            vec![
+                parser::RustLibrary {
+                    name: "unicode_helper".into(),
+                    sources: vec![helper.to_str().unwrap().to_string()],
+                    crate_type: "rlib".into(),
+                },
+                parser::RustLibrary {
+                    name: "my_derive".into(),
+                    sources: vec![derive.to_str().unwrap().to_string()],
+                    crate_type: "proc-macro".into(),
+                },
+                parser::RustLibrary {
+                    name: "my_app".into(),
+                    sources: vec![app.to_str().unwrap().to_string()],
+                    crate_type: "cdylib".into(),
+                },
+            ],
+            vec![],
+            vec![
+                parser::LinkCrates {
+                    target: "my_derive".into(),
+                    dependencies: vec!["unicode_helper".into()],
+                },
+                parser::LinkCrates {
+                    target: "my_app".into(),
+                    dependencies: vec!["my_derive".into()],
+                },
+            ],
+        );
+        preflight(
+            &makefile,
+            false,
+            None,
+            Some("wasm32-unknown-unknown"),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
         let _ = fs::remove_dir_all(&tmp);
     }
 }
