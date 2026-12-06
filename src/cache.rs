@@ -223,6 +223,7 @@ fn metadata_stamp(
 }
 
 /// Return only the fingerprint from [`metadata_stamp`].
+#[allow(dead_code)]
 pub fn metadata_fingerprint(
     crate_name: &str,
     edition: &str,

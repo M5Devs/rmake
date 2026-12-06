@@ -66,6 +66,10 @@ pub fn preflight(
     extra_lib_dirs: &[std::path::PathBuf],
     include_tests: bool,
 ) -> Result<()> {
+    let mut system_check = rmakefile.clone();
+    parser::resolve_system_libraries(&mut system_check)?;
+    parser::ensure_required_system_libraries(&system_check)?;
+
     let edition = rmakefile
         .project
         .as_ref()
@@ -409,6 +413,8 @@ mod tests {
             fetches: vec![],
             include_dirs: vec![],
             system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
         }
     }
 

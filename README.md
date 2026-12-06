@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.4.0" src="https://img.shields.io/badge/version-0.4.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -404,6 +404,59 @@ live under `libs/`.
 
 ---
 
+## Workspaces, system libraries, and tooling
+
+### Nested workspaces
+
+A root build file can merge child projects into one global DAG:
+
+```cmake
+project(workspace EDITION 2021)
+add_subdirectory(core)
+add_subdirectory(plugins)
+
+add_rust_executable(app SOURCES src/main.rs)
+target_link_crates(app PRIVATE corelib)
+```
+
+`core/RMakefile` declares `corelib` normally. Its sources are prefixed with
+`core/` (for example `core/src/lib.rs`) when merged, and `app` can link
+`corelib` across the directory boundary. `RMake.toml` workspaces use the same
+mechanism:
+
+```toml
+[workspace]
+members = ["core", "plugins"]
+```
+
+### System libraries
+
+```cmake
+find_system_library(zlib NAMES z zlib PKG_CONFIG zlib HEADERS zlib.h REQUIRED)
+
+add_rust_executable(tool SOURCES src/main.rs)
+target_link_crates(tool PRIVATE zlib)
+```
+
+RMake tries `pkg-config --cflags --libs` first, then searches standard include
+and library directories. Resolved include directories and `-l` flags are applied
+to targets that link the declared name. `REQUIRED` turns a miss into a preflight
+failure with package-manager hints.
+
+### Profiling, graphs, and scaffolding
+
+```bash
+rmake why-slow                 # slowest .ninja_log steps, with a bar chart
+rmake graph                    # Mermaid flowchart
+rmake graph --format dot       # Graphviz DOT
+rmake init my-app              # rust-bin template
+rmake init --template rust-c my-app
+rmake init --template wasm my-app
+```
+
+---
+
+
 ## CLI reference
 
 | Command | What it does |
@@ -417,6 +470,11 @@ live under `libs/`.
 | `rmake test` | Build and run targets declared with `add_rust_test`. |
 | `rmake test --filter <pattern>` | Run only matching test cases. |
 | `rmake test --no-run` | Build test binaries without running them. |
+| `rmake why-slow` | Show the slowest steps from `.ninja_log` as a table. |
+| `rmake graph` | Print the target DAG as Mermaid (`--format mermaid`, default). |
+| `rmake graph --format dot` | Print the target DAG as Graphviz DOT. |
+| `rmake init [dir]` | Scaffold a new project (`rust-bin`, `rust-c`, or `wasm`). |
+| `rmake init --template wasm [dir]` | Scaffold a WASM cdylib with an HTML harness. |
 | `rmake from-cargo` | Convert `Cargo.toml` in the current directory to `RMakefile`. |
 | `rmake clean-cache` | Delete the global artifact cache. |
 
@@ -437,6 +495,8 @@ live under `libs/`.
 | `target_link_system_libraries(<target> PRIVATE <libs...>)` | Link system libraries such as `m` or `pthread`. |
 | `set_target_linker(<target> <linker>)` | Select a linker for one target. |
 | `fetch_crate(<name> VERSION <version>)` | Download and compile a crates.io dependency. |
+| `add_subdirectory(<dir>)` | Merge a child build file into the global DAG. |
+| `find_system_library(<NAME> NAMES <names...> [PKG_CONFIG <pkg>] [HEADERS <headers...>] [REQUIRED])` | Discover a system library with pkg-config or standard paths. |
 
 Comments start with `#`. Strings may use single or double quotes. `${VAR}` is
 highlighted by the editor grammar and reserved for future variable expansion.

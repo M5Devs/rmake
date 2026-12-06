@@ -7,13 +7,16 @@ use crate::converter;
 use crate::executor;
 use crate::fetcher;
 use crate::generator;
+use crate::graph;
 use crate::parser;
 use crate::preflight;
+use crate::profiler;
+use crate::scaffold;
 use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",
@@ -32,6 +35,9 @@ Commands:
   build        Parse the RMakefile, run preflight checks, generate build.ninja and build with ninja
   check        Parse the RMakefile and run preflight checks without invoking ninja
   test         Build and run test targets declared with add_rust_test
+  why-slow     Show the slowest steps recorded in .ninja_log
+  graph        Print the target dependency graph (Mermaid or DOT)
+  init         Scaffold a new RMake project
   clean-cache  Wipe the global library artifact cache (~/.rmake/cache by default)
   from-cargo   Convert a Cargo.toml project in the current directory into an RMakefile
   help         Print this message or the help of the given subcommand(s)
@@ -82,6 +88,36 @@ Options:
   -h, --help             Print help
 ";
 
+const WHY_SLOW_HELP: &str = "\
+Show the slowest steps recorded in .ninja_log
+
+Usage: rmake why-slow
+
+Options:
+  -h, --help  Print help
+";
+
+const GRAPH_HELP: &str = "\
+Print the target dependency graph as Mermaid or Graphviz DOT
+
+Usage: rmake graph [OPTIONS]
+
+Options:
+  -f, --file <FILE>      [default: auto-discovered]
+      --format <FORMAT>  Output format: mermaid (default) or dot
+  -h, --help             Print help
+";
+
+const INIT_HELP: &str = "\
+Scaffold a new RMake project
+
+Usage: rmake init [OPTIONS] [DIRECTORY]
+
+Options:
+  -t, --template <TPL>  Template: rust-bin (default), rust-c, or wasm
+  -h, --help            Print help
+";
+
 const FROM_CARGO_HELP: &str = "\
 Convert a Cargo.toml project in the current directory into an RMakefile
 
@@ -117,6 +153,15 @@ pub enum Commands {
         no_run: bool,
     },
     CleanCache,
+    WhySlow,
+    Graph {
+        file: Option<String>,
+        format: graph::GraphFormat,
+    },
+    Init {
+        template: String,
+        directory: Option<String>,
+    },
     FromCargo {
         output: String,
         force: bool,
@@ -177,6 +222,12 @@ fn dispatch(command: Commands) -> Result<()> {
             no_run,
         ),
         Commands::CleanCache => run_clean_cache(),
+        Commands::WhySlow => run_why_slow(),
+        Commands::Graph { file, format } => run_graph(file.as_deref(), format),
+        Commands::Init {
+            template,
+            directory,
+        } => run_init(&template, directory.as_deref()),
         Commands::FromCargo {
             output,
             force,
@@ -201,6 +252,9 @@ fn parse_args(args: &[String]) -> Result<Option<Commands>> {
         "build" => parse_build(&args[1..]).map(Some),
         "check" => parse_check(&args[1..]).map(Some),
         "test" => parse_test_command(&args[1..]).map(Some),
+        "why-slow" => parse_why_slow(&args[1..]).map(Some),
+        "graph" => parse_graph(&args[1..]).map(Some),
+        "init" => parse_init(&args[1..]).map(Some),
         "clean-cache" => parse_clean_cache(&args[1..]).map(Some),
         "from-cargo" => parse_from_cargo(&args[1..]).map(Some),
         other if other.starts_with('-') => {
@@ -336,6 +390,84 @@ fn parse_test_command(args: &[String]) -> Result<Commands> {
     })
 }
 
+fn parse_why_slow(args: &[String]) -> Result<Commands> {
+    if let Some(argument) = args.first() {
+        match argument.as_str() {
+            "-h" | "--help" => {
+                print!("{WHY_SLOW_HELP}");
+                std::process::exit(0);
+            }
+            other => bail!("unexpected argument '{other}' for 'why-slow'"),
+        }
+    }
+    Ok(Commands::WhySlow)
+}
+
+fn parse_graph(args: &[String]) -> Result<Commands> {
+    let mut file = None;
+    let mut format = graph::GraphFormat::Mermaid;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        match argument {
+            "-f" | "--file" => file = Some(take_value(args, &mut index, "--file")?),
+            "--format" => {
+                let value = take_value(args, &mut index, "--format")?;
+                format = graph::GraphFormat::parse(&value)?;
+            }
+            "-h" | "--help" => {
+                print!("{GRAPH_HELP}");
+                std::process::exit(0);
+            }
+            _ if argument.starts_with("-f=") => file = Some(argument["-f=".len()..].to_string()),
+            _ if argument.starts_with("--file=") => {
+                file = Some(argument["--file=".len()..].to_string())
+            }
+            _ if argument.starts_with("--format=") => {
+                format = graph::GraphFormat::parse(&argument["--format=".len()..])?;
+            }
+            other => bail!("unknown option '{other}' for 'graph'\n\n{GRAPH_HELP}"),
+        }
+        index += 1;
+    }
+    Ok(Commands::Graph { file, format })
+}
+
+fn parse_init(args: &[String]) -> Result<Commands> {
+    let mut template = scaffold::DEFAULT_TEMPLATE.to_string();
+    let mut directory = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        match argument {
+            "-t" | "--template" => {
+                template = take_value(args, &mut index, "--template")?;
+            }
+            "-h" | "--help" => {
+                print!("{INIT_HELP}");
+                std::process::exit(0);
+            }
+            _ if argument.starts_with("--template=") => {
+                template = argument["--template=".len()..].to_string();
+            }
+            other if other.starts_with('-') => {
+                bail!("unknown option '{other}' for 'init'\n\n{INIT_HELP}")
+            }
+            other => {
+                if directory.is_some() {
+                    bail!("unexpected extra directory argument '{other}' for 'init'");
+                }
+                directory = Some(other.to_string());
+            }
+        }
+        index += 1;
+    }
+    Ok(Commands::Init {
+        template,
+        directory,
+    })
+}
+
 fn parse_clean_cache(args: &[String]) -> Result<Commands> {
     if let Some(argument) = args.first() {
         match argument.as_str() {
@@ -463,6 +595,12 @@ fn register_fetched_crate(
 fn prepare_project(file: Option<&str>) -> Result<parser::RMakefile> {
     let file = resolve_build_file(file)?;
     let mut rmakefile = parser::parse_file(&file)?;
+    if let Some(parent) = Path::new(&file)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        parser::rebase_paths(&mut rmakefile, parent);
+    }
 
     // Fetch any crates declared with fetch_crate() and register them as
     // library targets so they can be linked via target_link_crates.
@@ -471,6 +609,9 @@ fn prepare_project(file: Option<&str>) -> Result<parser::RMakefile> {
         let fetched = fetcher.fetch(&fetch.name, &fetch.version)?;
         register_fetched_crate(&mut rmakefile.libraries, fetched);
     }
+
+    // Resolve find_system_library declarations before validation/generation.
+    parser::resolve_system_libraries(&mut rmakefile)?;
 
     // Validate cross-references now that fetched crates are known targets.
     parser::validate_references(&rmakefile, &[])?;
@@ -688,6 +829,26 @@ fn discover_extern_libs_excluding(rmakefile: &parser::RMakefile) -> Vec<(String,
         .collect()
 }
 
+fn run_why_slow() -> Result<()> {
+    let log = Path::new(".ninja_log");
+    if !log.is_file() {
+        bail!("no .ninja_log found; run `rmake build` first");
+    }
+    let entries = profiler::read_ninja_log(log)?;
+    print!("{}", profiler::render(&entries));
+    Ok(())
+}
+
+fn run_graph(file: Option<&str>, format: graph::GraphFormat) -> Result<()> {
+    let rmakefile = prepare_project(file)?;
+    print!("{}", graph::render(&rmakefile, format));
+    Ok(())
+}
+
+fn run_init(template: &str, directory: Option<&str>) -> Result<()> {
+    scaffold::init(template, Path::new(directory.unwrap_or(".")))
+}
+
 fn run_clean_cache() -> Result<()> {
     let cache = cache::Cache::new()?;
     cache.clean()?;
@@ -867,6 +1028,45 @@ mod tests {
         assert!(parse_args(&args(&["from-cargo", "--output"])).is_err());
     }
 
+    #[test]
+    fn parses_graph_options() {
+        let parsed = parse_args(&args(&["graph", "--format", "dot", "-f", "Build.file"]))
+            .unwrap()
+            .unwrap();
+        match parsed {
+            Commands::Graph { file, format } => {
+                assert_eq!(file.as_deref(), Some("Build.file"));
+                assert_eq!(format, graph::GraphFormat::Dot);
+            }
+            _ => panic!("expected graph"),
+        }
+    }
+
+    #[test]
+    fn parses_init_options() {
+        let parsed = parse_args(&args(&["init", "--template", "wasm", "demo"]))
+            .unwrap()
+            .unwrap();
+        match parsed {
+            Commands::Init {
+                template,
+                directory,
+            } => {
+                assert_eq!(template, "wasm");
+                assert_eq!(directory.as_deref(), Some("demo"));
+            }
+            _ => panic!("expected init"),
+        }
+    }
+
+    #[test]
+    fn parses_why_slow() {
+        assert!(matches!(
+            parse_args(&args(&["why-slow"])).unwrap().unwrap(),
+            Commands::WhySlow
+        ));
+    }
+
     fn test_dir(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("rmake-cli-test-{}-{name}", std::process::id()));
@@ -891,6 +1091,15 @@ mod tests {
     fn run_rmake_build(directory: &Path) -> std::process::Output {
         Command::new(rmake_binary())
             .arg("build")
+            .current_dir(directory)
+            .env("RMAKE_CACHE_DIR", directory.join("cache"))
+            .output()
+            .unwrap()
+    }
+
+    fn run_rmake(directory: &Path, arguments: &[&str]) -> std::process::Output {
+        Command::new(rmake_binary())
+            .args(arguments)
             .current_dir(directory)
             .env("RMAKE_CACHE_DIR", directory.join("cache"))
             .output()
@@ -1118,6 +1327,116 @@ mod tests {
         assert_eq!(output.status.code(), Some(101));
         assert!(String::from_utf8_lossy(&output.stdout).contains("FAILED"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_creates_rust_c_project() {
+        let dir = test_dir("init-rust-c");
+        let target = dir.join("scaffolded");
+        let output = run_rmake(
+            &dir,
+            &["init", "--template", "rust-c", target.to_str().unwrap()],
+        );
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(target.join("RMakefile").is_file());
+        assert!(target.join("c_src/math_utils.c").is_file());
+        assert!(target.join("include/math_utils.h").is_file());
+        assert!(target.join("src/main.rs").is_file());
+        assert!(target.join(".gitignore").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn graph_prints_mermaid_for_nested_workspace() {
+        let dir = test_dir("graph-workspace");
+        std::fs::write(
+            dir.join("RMakefile"),
+            "project(graph_demo EDITION 2021)\nadd_subdirectory(core)\nadd_rust_executable(app SOURCES src/main.rs)\ntarget_link_crates(app PRIVATE corelib)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("core/src")).unwrap();
+        std::fs::write(
+            dir.join("core/RMakefile"),
+            "add_rust_library(corelib SOURCES src/lib.rs)\n",
+        )
+        .unwrap();
+
+        let output = run_rmake(&dir, &["graph"]);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("flowchart TD"));
+        assert!(stdout.contains("app --> corelib"), "stdout: {stdout}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn why_slow_reads_ninja_log() {
+        let dir = test_dir("why-slow");
+        std::fs::write(
+            dir.join(".ninja_log"),
+            "# ninja log v5\n0\t150\t0\tlibslow.rlib\thash\n0\t50\t0\tfast.o\thash\n",
+        )
+        .unwrap();
+
+        let output = run_rmake(&dir, &["why-slow"]);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Build profile: 2 steps"),
+            "stdout: {stdout}"
+        );
+        let slow = stdout.find("libslow.rlib").unwrap();
+        let fast = stdout.find("fast.o").unwrap();
+        assert!(slow < fast, "stdout: {stdout}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_nested_workspace() {
+        let dir = test_dir("nested-workspace-build");
+        std::fs::write(
+            dir.join("RMakefile"),
+            "project(workspace_demo EDITION 2021)\nadd_subdirectory(core)\nadd_rust_executable(workspace_demo SOURCES src/main.rs)\ntarget_link_crates(workspace_demo PRIVATE corelib)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("core/src")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("core/RMakefile"),
+            "add_rust_library(corelib SOURCES src/lib.rs)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("core/src/lib.rs"),
+            "pub fn answer() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn main() { println!(\"{}\", corelib::answer()); }\n",
+        )
+        .unwrap();
+
+        let output = run_rmake_build(&dir);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_binary_exists(&dir, "workspace_demo");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

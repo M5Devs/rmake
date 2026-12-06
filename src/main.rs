@@ -6,10 +6,13 @@ mod converter;
 mod executor;
 mod fetcher;
 mod generator;
+mod graph;
 mod hash;
 mod json;
 mod parser;
 mod preflight;
+mod profiler;
+mod scaffold;
 mod semver;
 mod toml;
 

@@ -54,6 +54,8 @@ pub fn generate(
     linker: Option<&str>,
     target: Option<&str>,
 ) -> Result<String> {
+    crate::parser::ensure_required_system_libraries(rmakefile)?;
+
     let mut out = String::new();
     out.push_str(RUSTC_RULE);
     out.push_str(RUSTC_TEST_RULE);
@@ -79,6 +81,12 @@ pub fn generate(
     for cl in &rmakefile.cpp_libraries {
         c_lib_names.insert(cl.name.as_str());
     }
+    let system_library_map: HashMap<&str, &crate::parser::SystemLibrary> = rmakefile
+        .system_libraries
+        .iter()
+        .map(|library| (library.name.as_str(), library))
+        .collect();
+    let system_library_names: HashSet<&str> = system_library_map.keys().copied().collect();
 
     // Merge link dependencies per target (multiple target_link_crates lines merge).
     let mut link_deps: HashMap<String, Vec<String>> = HashMap::new();
@@ -121,16 +129,25 @@ pub fn generate(
 
     // --- C libraries: compile each source to .o, then archive into .a ---
     for c_lib in &rmakefile.c_libraries {
-        let incs = include_dirs.get(&c_lib.name).cloned().unwrap_or_default();
-        let inc_flags: String = incs
+        let mut cflags: Vec<String> = include_dirs
+            .get(&c_lib.name)
+            .cloned()
+            .unwrap_or_default()
             .iter()
-            .map(|d| format!("-I{}", d))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let cflags_str = if inc_flags.is_empty() {
+            .map(|directory| format!("-I{}", directory))
+            .collect();
+        cflags.extend(system_compile_flags_for(
+            &c_lib.name,
+            &link_deps,
+            &system_libs,
+            &system_library_map,
+        ));
+        cflags.sort();
+        cflags.dedup();
+        let cflags_str = if cflags.is_empty() {
             String::new()
         } else {
-            format!("cflags = {}", inc_flags)
+            format!("cflags = {}", cflags.join(" "))
         };
 
         let object_files: Vec<String> = c_lib.sources.iter().map(|src| object_path(src)).collect();
@@ -153,16 +170,25 @@ pub fn generate(
 
     // --- C++ libraries: compile each source to .o, then archive into .a ---
     for cpp_lib in &rmakefile.cpp_libraries {
-        let incs = include_dirs.get(&cpp_lib.name).cloned().unwrap_or_default();
-        let inc_flags: String = incs
+        let mut cxxflags: Vec<String> = include_dirs
+            .get(&cpp_lib.name)
+            .cloned()
+            .unwrap_or_default()
             .iter()
-            .map(|d| format!("-I{}", d))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let cxxflags_str = if inc_flags.is_empty() {
+            .map(|directory| format!("-I{}", directory))
+            .collect();
+        cxxflags.extend(system_compile_flags_for(
+            &cpp_lib.name,
+            &link_deps,
+            &system_libs,
+            &system_library_map,
+        ));
+        cxxflags.sort();
+        cxxflags.dedup();
+        let cxxflags_str = if cxxflags.is_empty() {
             String::new()
         } else {
-            format!("cxxflags = {}", inc_flags)
+            format!("cxxflags = {}", cxxflags.join(" "))
         };
 
         let object_files: Vec<String> =
@@ -190,7 +216,9 @@ pub fn generate(
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         let rust_deps: Vec<&str> = deps
             .iter()
-            .filter(|d| !c_lib_names.contains(d.as_str()))
+            .filter(|d| {
+                !c_lib_names.contains(d.as_str()) && !system_library_names.contains(d.as_str())
+            })
             .map(|s| s.as_str())
             .collect();
         let order_only = order_only_inputs(&dep_refs, &c_lib_names, &rust_lib_names);
@@ -217,8 +245,13 @@ pub fn generate(
         }
         flags.extend(compile_options_for(&library.name, rmakefile));
         // Add -l flags for C/C++ and system library dependencies.
-        let native_lib_flags =
-            native_lib_flags_for(&library.name, &link_deps, &system_libs, &c_lib_names);
+        let native_lib_flags = native_lib_flags_for(
+            &library.name,
+            &link_deps,
+            &system_libs,
+            &c_lib_names,
+            &system_library_map,
+        );
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
@@ -240,7 +273,9 @@ pub fn generate(
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         let rust_deps: Vec<&str> = deps
             .iter()
-            .filter(|d| !c_lib_names.contains(d.as_str()))
+            .filter(|d| {
+                !c_lib_names.contains(d.as_str()) && !system_library_names.contains(d.as_str())
+            })
             .map(|s| s.as_str())
             .collect();
         let order_only = order_only_inputs(&dep_refs, &c_lib_names, &rust_lib_names);
@@ -267,8 +302,13 @@ pub fn generate(
         }
         flags.extend(compile_options_for(&executable.name, rmakefile));
         // Add -l flags for C/C++ and system library dependencies.
-        let native_lib_flags =
-            native_lib_flags_for(&executable.name, &link_deps, &system_libs, &c_lib_names);
+        let native_lib_flags = native_lib_flags_for(
+            &executable.name,
+            &link_deps,
+            &system_libs,
+            &c_lib_names,
+            &system_library_map,
+        );
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
@@ -290,7 +330,9 @@ pub fn generate(
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         let rust_deps: Vec<&str> = deps
             .iter()
-            .filter(|d| !c_lib_names.contains(d.as_str()))
+            .filter(|d| {
+                !c_lib_names.contains(d.as_str()) && !system_library_names.contains(d.as_str())
+            })
             .map(|s| s.as_str())
             .collect();
         let order_only = order_only_inputs(&dep_refs, &c_lib_names, &rust_lib_names);
@@ -315,8 +357,13 @@ pub fn generate(
             flags.push(linker_flag(linker_name));
         }
         flags.extend(compile_options_for(&test.name, rmakefile));
-        let native_lib_flags =
-            native_lib_flags_for(&test.name, &link_deps, &system_libs, &c_lib_names);
+        let native_lib_flags = native_lib_flags_for(
+            &test.name,
+            &link_deps,
+            &system_libs,
+            &c_lib_names,
+            &system_library_map,
+        );
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
@@ -378,6 +425,7 @@ fn native_lib_flags_for(
     link_deps: &HashMap<String, Vec<String>>,
     system_libs: &HashMap<String, Vec<String>>,
     c_lib_names: &HashSet<&str>,
+    system_libraries: &HashMap<&str, &crate::parser::SystemLibrary>,
 ) -> String {
     let mut flags: Vec<String> = Vec::new();
 
@@ -385,20 +433,141 @@ fn native_lib_flags_for(
     if let Some(deps) = link_deps.get(target) {
         for dep in deps {
             if c_lib_names.contains(dep.as_str()) {
-                flags.push("-L .".to_string());
-                flags.push(format!("-l{}", dep));
+                push_unique(&mut flags, "-L .".to_string());
+                push_unique(&mut flags, format!("-l{}", dep));
             }
         }
     }
 
-    // Collect system library dependencies.
+    // Discovered system libraries reached directly or through another target.
+    for library in system_libraries_for_target(target, link_deps, system_libs, system_libraries) {
+        append_system_library_flags(&mut flags, library);
+    }
+
+    // Legacy target_link_system_libraries entries. If the name was declared
+    // with find_system_library, use its resolved flags; otherwise emit -l.
     if let Some(libs) = system_libs.get(target) {
         for lib in libs {
-            flags.push(format!("-l{}", lib));
+            if let Some(discovered) = system_libraries.get(lib.as_str()) {
+                append_system_library_flags(&mut flags, discovered);
+            } else {
+                push_unique(&mut flags, format!("-l{}", lib));
+            }
         }
     }
 
     flags.join(" ")
+}
+
+fn system_compile_flags_for(
+    target: &str,
+    link_deps: &HashMap<String, Vec<String>>,
+    system_libs: &HashMap<String, Vec<String>>,
+    system_libraries: &HashMap<&str, &crate::parser::SystemLibrary>,
+) -> Vec<String> {
+    let mut flags = Vec::new();
+    for library in system_libraries_for_target(target, link_deps, system_libs, system_libraries) {
+        append_system_compile_flags(&mut flags, library);
+    }
+    if let Some(libs) = system_libs.get(target) {
+        for lib in libs {
+            if let Some(discovered) = system_libraries.get(lib.as_str()) {
+                append_system_compile_flags(&mut flags, discovered);
+            }
+        }
+    }
+    flags
+}
+
+fn append_system_compile_flags(flags: &mut Vec<String>, library: &crate::parser::SystemLibrary) {
+    for directory in &library.include_dirs {
+        push_unique(flags, format!("-I{}", directory));
+    }
+    for flag in &library.compile_flags {
+        push_unique(flags, flag.clone());
+    }
+}
+
+fn system_libraries_for_target<'a>(
+    target: &str,
+    link_deps: &HashMap<String, Vec<String>>,
+    system_libs: &HashMap<String, Vec<String>>,
+    system_libraries: &'a HashMap<&str, &'a crate::parser::SystemLibrary>,
+) -> Vec<&'a crate::parser::SystemLibrary> {
+    let mut found = Vec::new();
+    let mut visited = HashSet::new();
+    collect_system_libraries(
+        target,
+        link_deps,
+        system_libs,
+        system_libraries,
+        &mut visited,
+        &mut found,
+    );
+    found
+}
+
+fn collect_system_libraries<'a>(
+    target: &str,
+    link_deps: &HashMap<String, Vec<String>>,
+    system_libs: &HashMap<String, Vec<String>>,
+    system_libraries: &'a HashMap<&str, &'a crate::parser::SystemLibrary>,
+    visited: &mut HashSet<String>,
+    found: &mut Vec<&'a crate::parser::SystemLibrary>,
+) {
+    if !visited.insert(target.to_string()) {
+        return;
+    }
+    if let Some(libs) = system_libs.get(target) {
+        for lib in libs {
+            if let Some(library) = system_libraries.get(lib.as_str()) {
+                if !found.iter().any(|candidate| candidate.name == library.name) {
+                    found.push(library);
+                }
+            }
+        }
+    }
+    let Some(dependencies) = link_deps.get(target) else {
+        return;
+    };
+    for dependency in dependencies {
+        if let Some(library) = system_libraries.get(dependency.as_str()) {
+            if !found.iter().any(|candidate| candidate.name == library.name) {
+                found.push(library);
+            }
+        } else if link_deps.contains_key(dependency) || system_libs.contains_key(dependency) {
+            collect_system_libraries(
+                dependency,
+                link_deps,
+                system_libs,
+                system_libraries,
+                visited,
+                found,
+            );
+        }
+    }
+}
+
+fn append_system_library_flags(flags: &mut Vec<String>, library: &crate::parser::SystemLibrary) {
+    if !library.found {
+        push_unique(flags, format!("-l{}", library.name));
+        return;
+    }
+    for directory in &library.link_dirs {
+        push_unique(flags, format!("-L{}", directory));
+    }
+    for name in &library.libs {
+        push_unique(flags, format!("-l{}", name));
+    }
+    for argument in &library.link_args {
+        push_unique(flags, argument.clone());
+    }
+}
+
+fn push_unique(values: &mut Vec<String>, value: String) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
 }
 
 /// Compile flags declared for a target via `target_compile_options`.
@@ -512,6 +681,8 @@ mod tests {
             fetches: vec![],
             include_dirs: vec![],
             system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
         }
     }
 
@@ -566,6 +737,8 @@ mod tests {
             fetches: vec![],
             include_dirs: vec![],
             system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule cc"));
@@ -599,6 +772,8 @@ mod tests {
                 dirs: vec!["include".into()],
             }],
             system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("build c_src/math_utils.o: cc c_src/math_utils.c"));
@@ -626,6 +801,8 @@ mod tests {
             fetches: vec![],
             include_dirs: vec![],
             system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule cxx"));
@@ -661,6 +838,8 @@ mod tests {
             fetches: vec![],
             include_dirs: vec![],
             system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         // The executable depends on the C archive (order-only).
@@ -693,6 +872,8 @@ mod tests {
                 target: "demo".into(),
                 libs: vec!["m".into(), "pthread".into()],
             }],
+            system_libraries: vec![],
+            subdirectories: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("-lm"));
@@ -727,6 +908,8 @@ mod tests {
             fetches: vec![],
             include_dirs: vec![],
             system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
@@ -763,11 +946,63 @@ mod tests {
             fetches: vec![],
             include_dirs: vec![],
             system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule rustc_test"));
         assert!(ninja.contains("command = rustc --test $rustc_flags -o $out $in"));
         assert!(ninja.contains("build math_tests: rustc_test tests/math.rs || libmath_lib.rlib"));
         assert!(ninja.contains("--extern math_lib=libmath_lib.rlib -L ."));
+    }
+
+    #[test]
+    fn generate_uses_discovered_system_library_flags() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "demo".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "demo".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![],
+            tests: vec![],
+            c_libraries: vec![crate::parser::CLibrary {
+                name: "c_math".into(),
+                sources: vec!["c_src/math.c".into()],
+            }],
+            cpp_libraries: vec![],
+            links: vec![crate::parser::LinkCrates {
+                target: "demo".into(),
+                dependencies: vec!["c_math".into()],
+            }],
+            compile_options: vec![],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![crate::parser::SystemLibraries {
+                target: "c_math".into(),
+                libs: vec!["zlib".into()],
+            }],
+            system_libraries: vec![crate::parser::SystemLibrary {
+                name: "zlib".into(),
+                names: vec!["z".into()],
+                pkg_config: Some("zlib".into()),
+                headers: vec!["zlib.h".into()],
+                required: true,
+                include_dirs: vec!["/usr/include".into()],
+                link_dirs: vec!["/usr/lib".into()],
+                libs: vec!["z".into()],
+                compile_flags: vec![],
+                link_args: vec![],
+                found: true,
+            }],
+            subdirectories: vec![],
+        };
+        let ninja = generate(&makefile, false, None, None).unwrap();
+        assert!(ninja.contains("cflags = -I/usr/include"));
+        assert!(ninja.contains("-L/usr/lib -lz"));
     }
 }

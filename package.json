@@ -2,7 +2,7 @@
   "name": "rmake-language",
   "displayName": "RMake",
   "description": "Syntax highlighting and language support for RMake build files.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "M5Devs",
   "license": "LGPL-3.0",
   "private": true,

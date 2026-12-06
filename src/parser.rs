@@ -1,5 +1,7 @@
 use crate::error::Result;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// A parsed `project(<name> EDITION <edition>)` declaration.
 #[derive(Debug, Clone)]
@@ -112,6 +114,26 @@ pub struct SystemLibraries {
     pub libs: Vec<String>,
 }
 
+/// A `find_system_library(...)` declaration.
+///
+/// The declaration is resolved at project-preparation time with `pkg-config`
+/// or a filesystem fallback. Resolved include/link information is consumed by
+/// the generator when a target links to this library name.
+#[derive(Debug, Clone, Default)]
+pub struct SystemLibrary {
+    pub name: String,
+    pub names: Vec<String>,
+    pub pkg_config: Option<String>,
+    pub headers: Vec<String>,
+    pub required: bool,
+    pub include_dirs: Vec<String>,
+    pub link_dirs: Vec<String>,
+    pub libs: Vec<String>,
+    pub compile_flags: Vec<String>,
+    pub link_args: Vec<String>,
+    pub found: bool,
+}
+
 /// The top-level structure of an RMakefile.
 #[derive(Debug, Clone, Default)]
 pub struct RMakefile {
@@ -127,6 +149,8 @@ pub struct RMakefile {
     pub fetches: Vec<FetchCrate>,
     pub include_dirs: Vec<IncludeDirectories>,
     pub system_libs: Vec<SystemLibraries>,
+    pub system_libraries: Vec<SystemLibrary>,
+    pub subdirectories: Vec<String>,
 }
 
 /// Parse the full contents of an RMakefile into an [`RMakefile`].
@@ -145,6 +169,8 @@ pub struct RMakefile {
 /// - `fetch_crate(<name> VERSION <version>)`
 /// - `target_include_directories(<target> PRIVATE <dirs...>)`
 /// - `target_link_system_libraries(<target> PRIVATE <libs...>)`
+/// - `add_subdirectory(<dir>)`
+/// - `find_system_library(<NAME> NAMES <names...> [PKG_CONFIG <pkg>] [HEADERS <headers...>] [REQUIRED])`
 ///
 /// Note: cross-reference validation (e.g. ensuring `target_link_crates`
 /// targets exist) is NOT performed here. Call [`validate_references`]
@@ -216,6 +242,16 @@ pub fn parse(content: &str) -> Result<RMakefile> {
                     .system_libs
                     .push(parse_system_libraries(args, lineno + 1)?);
             }
+            "add_subdirectory" => {
+                makefile
+                    .subdirectories
+                    .push(parse_subdirectory(args, lineno + 1)?);
+            }
+            "find_system_library" => {
+                makefile
+                    .system_libraries
+                    .push(parse_find_system_library(args, lineno + 1)?);
+            }
             unknown => bail!("unknown directive '{unknown}' at line {}", lineno + 1),
         }
     }
@@ -223,13 +259,205 @@ pub fn parse(content: &str) -> Result<RMakefile> {
 }
 
 /// Read and parse a build file, routing TOML manifests through [`parse_toml`].
+///
+/// `add_subdirectory` declarations are followed recursively. Every target's
+/// source/include paths are prefixed with its directory relative to the root
+/// build file, so the merged [`RMakefile`] describes one global DAG.
 pub fn parse_file(path: &str) -> Result<RMakefile> {
-    let content = std::fs::read_to_string(path)?;
-    if path.to_ascii_lowercase().ends_with(".toml") {
-        parse_toml(&content)
-    } else {
-        parse(&content)
+    let path = Path::new(path);
+    let mut visited = HashSet::new();
+    parse_file_recursive(path, Path::new(""), &mut visited)
+}
+
+/// Rebase already-parsed paths onto `base`, which is typically the directory
+/// containing the root build file when RMake is invoked from elsewhere.
+pub fn rebase_paths(makefile: &mut RMakefile, base: &Path) {
+    prefix_paths(makefile, base);
+}
+
+const CHILD_BUILD_FILES: [&str; 5] = [
+    "RMakefile",
+    "RMakeLists.txt",
+    "RMake.toml",
+    "rmakefile",
+    "rmakelists.txt",
+];
+
+fn parse_file_recursive(
+    path: &Path,
+    prefix: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<RMakefile> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| anyhow!("failed to read build file '{}': {error}", path.display()))?;
+    if !visited.insert(canonical) {
+        bail!("circular add_subdirectory detected at '{}'", path.display());
     }
+
+    let content = std::fs::read_to_string(path)?;
+    let mut makefile = if path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".toml")
+    {
+        parse_toml(&content)?
+    } else {
+        parse(&content)?
+    };
+    prefix_paths(&mut makefile, prefix);
+
+    let subdirectories = std::mem::take(&mut makefile.subdirectories);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for subdirectory in subdirectories {
+        let child_dir = parent.join(&subdirectory);
+        let child_file = discover_child_build_file(&child_dir)?;
+        let child_prefix = if prefix.as_os_str().is_empty() {
+            PathBuf::from(&subdirectory)
+        } else {
+            prefix.join(&subdirectory)
+        };
+        let child = parse_file_recursive(&child_file, &child_prefix, visited)?;
+        merge_makefile(&mut makefile, child)?;
+    }
+    Ok(makefile)
+}
+
+fn discover_child_build_file(directory: &Path) -> Result<PathBuf> {
+    for candidate in CHILD_BUILD_FILES {
+        let path = directory.join(candidate);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    bail!(
+        "no build file found in subdirectory '{}' (looked for: {})",
+        directory.display(),
+        CHILD_BUILD_FILES.join(", ")
+    )
+}
+
+fn prefix_paths(makefile: &mut RMakefile, prefix: &Path) {
+    if prefix.as_os_str().is_empty() {
+        return;
+    }
+    for executable in &mut makefile.executables {
+        executable.sources = executable
+            .sources
+            .iter()
+            .map(|source| join_prefix(prefix, source))
+            .collect();
+    }
+    for library in &mut makefile.libraries {
+        library.sources = library
+            .sources
+            .iter()
+            .map(|source| join_prefix(prefix, source))
+            .collect();
+    }
+    for test in &mut makefile.tests {
+        test.sources = test
+            .sources
+            .iter()
+            .map(|source| join_prefix(prefix, source))
+            .collect();
+    }
+    for library in &mut makefile.c_libraries {
+        library.sources = library
+            .sources
+            .iter()
+            .map(|source| join_prefix(prefix, source))
+            .collect();
+    }
+    for library in &mut makefile.cpp_libraries {
+        library.sources = library
+            .sources
+            .iter()
+            .map(|source| join_prefix(prefix, source))
+            .collect();
+    }
+    for include in &mut makefile.include_dirs {
+        include.dirs = include
+            .dirs
+            .iter()
+            .map(|directory| join_prefix(prefix, directory))
+            .collect();
+    }
+}
+
+fn join_prefix(prefix: &Path, path: &str) -> String {
+    if Path::new(path).is_absolute() {
+        return path.to_string();
+    }
+    let joined = prefix.join(path);
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        if component == std::path::Component::CurDir {
+            continue;
+        }
+        normalized.push(component.as_os_str());
+    }
+    normalized.display().to_string()
+}
+
+fn merge_makefile(root: &mut RMakefile, child: RMakefile) -> Result<()> {
+    let mut existing: HashSet<String> = target_names(root).into_iter().collect();
+    for name in target_names(&child) {
+        if !existing.insert(name.clone()) {
+            bail!("duplicate target '{name}' across workspace directories");
+        }
+    }
+    for library in &child.system_libraries {
+        if root
+            .system_libraries
+            .iter()
+            .any(|candidate| candidate.name == library.name)
+        {
+            bail!(
+                "duplicate find_system_library declaration '{}'",
+                library.name
+            );
+        }
+    }
+
+    if root.project.is_none() {
+        root.project = child.project;
+    }
+    root.executables.extend(child.executables);
+    root.libraries.extend(child.libraries);
+    root.tests.extend(child.tests);
+    root.c_libraries.extend(child.c_libraries);
+    root.cpp_libraries.extend(child.cpp_libraries);
+    root.links.extend(child.links);
+    root.compile_options.extend(child.compile_options);
+    root.target_linkers.extend(child.target_linkers);
+    root.fetches.extend(child.fetches);
+    root.include_dirs.extend(child.include_dirs);
+    root.system_libs.extend(child.system_libs);
+    root.system_libraries.extend(child.system_libraries);
+    root.subdirectories.extend(child.subdirectories);
+    Ok(())
+}
+
+fn target_names(makefile: &RMakefile) -> Vec<String> {
+    makefile
+        .executables
+        .iter()
+        .map(|target| target.name.clone())
+        .chain(makefile.libraries.iter().map(|target| target.name.clone()))
+        .chain(makefile.tests.iter().map(|target| target.name.clone()))
+        .chain(
+            makefile
+                .c_libraries
+                .iter()
+                .map(|target| target.name.clone()),
+        )
+        .chain(
+            makefile
+                .cpp_libraries
+                .iter()
+                .map(|target| target.name.clone()),
+        )
+        .collect()
 }
 
 /// Parse an `RMake.toml` manifest into the same [`RMakefile`] model used by
@@ -259,29 +487,39 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
     let root = value
         .as_table()
         .ok_or_else(|| anyhow!("RMake.toml must contain a table"))?;
-    let project = root
-        .get("project")
-        .and_then(crate::toml::Value::as_table)
-        .ok_or_else(|| anyhow!("RMake.toml is missing a [project] table"))?;
-    let project_name = project
-        .get("name")
-        .and_then(crate::toml::Value::as_str)
-        .filter(|name| !name.trim().is_empty())
-        .ok_or_else(|| anyhow!("[project] is missing a name"))?
-        .to_string();
-    let edition = match project.get("edition") {
+    let project = root.get("project").and_then(crate::toml::Value::as_table);
+    let workspace = root.get("workspace").and_then(crate::toml::Value::as_table);
+    if project.is_none() && workspace.is_none() {
+        bail!("RMake.toml is missing a [project] table");
+    }
+    let project_name = match project {
+        Some(project) => project
+            .get("name")
+            .and_then(crate::toml::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| anyhow!("[project] is missing a name"))?
+            .to_string(),
+        None => "workspace".to_string(),
+    };
+    let edition = match project.and_then(|project| project.get("edition")) {
         Some(crate::toml::Value::String(edition)) if !edition.trim().is_empty() => edition.clone(),
         Some(crate::toml::Value::Integer(edition)) => edition.to_string(),
         _ => "2021".to_string(),
     };
 
     let mut makefile = RMakefile {
-        project: Some(Project {
+        project: project.map(|_| Project {
             name: project_name.clone(),
             edition,
         }),
         ..RMakefile::default()
     };
+
+    if let Some(workspace) = workspace {
+        if let Some(members) = sources_from(workspace.get("members")) {
+            makefile.subdirectories.extend(members);
+        }
+    }
 
     if let Some(bins) = root.get("bin").and_then(crate::toml::Value::as_array) {
         for (index, bin) in bins.iter().enumerate() {
@@ -341,9 +579,12 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
         }
     }
 
-    if makefile.executables.is_empty() && makefile.libraries.is_empty() && makefile.tests.is_empty()
+    if makefile.executables.is_empty()
+        && makefile.libraries.is_empty()
+        && makefile.tests.is_empty()
+        && makefile.subdirectories.is_empty()
     {
-        bail!("RMake.toml defines no [[bin]], [[lib]], or [[test]] targets");
+        bail!("RMake.toml defines no [[bin]], [[lib]], [[test]], or workspace members");
     }
 
     let mut dependencies = Vec::new();
@@ -701,6 +942,296 @@ fn parse_system_libraries(args: &str, lineno: usize) -> Result<SystemLibraries> 
         target: tokens[0].to_string(),
         libs,
     })
+}
+
+fn parse_subdirectory(args: &str, lineno: usize) -> Result<String> {
+    let directory = unquote(args.trim());
+    if directory.is_empty() {
+        bail!("expected add_subdirectory(<dir>) at line {lineno}");
+    }
+    Ok(directory.to_string())
+}
+
+fn parse_find_system_library(args: &str, lineno: usize) -> Result<SystemLibrary> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let Some(name) = tokens.first() else {
+        bail!("expected find_system_library(<NAME> NAMES <names...>) at line {lineno}");
+    };
+    let mut library = SystemLibrary {
+        name: unquote(name).to_string(),
+        ..SystemLibrary::default()
+    };
+    if library.name.is_empty() {
+        bail!("empty system library name at line {lineno}");
+    }
+
+    let mut index = 1;
+    while index < tokens.len() {
+        match tokens[index] {
+            "NAMES" => {
+                index += 1;
+                while index < tokens.len() && !is_system_library_keyword(tokens[index]) {
+                    library.names.push(unquote(tokens[index]).to_string());
+                    index += 1;
+                }
+            }
+            "PKG_CONFIG" => {
+                index += 1;
+                let Some(package) = tokens.get(index) else {
+                    bail!("PKG_CONFIG requires a package name at line {lineno}");
+                };
+                library.pkg_config = Some(unquote(package).to_string());
+                index += 1;
+            }
+            "HEADERS" => {
+                index += 1;
+                while index < tokens.len() && !is_system_library_keyword(tokens[index]) {
+                    library.headers.push(unquote(tokens[index]).to_string());
+                    index += 1;
+                }
+            }
+            "REQUIRED" => {
+                library.required = true;
+                index += 1;
+            }
+            other => bail!(
+                "unknown find_system_library option '{}' at line {lineno}",
+                other
+            ),
+        }
+    }
+
+    if library.names.is_empty() {
+        bail!(
+            "find_system_library '{}' requires NAMES at line {lineno}",
+            library.name
+        );
+    }
+    Ok(library)
+}
+
+fn is_system_library_keyword(token: &str) -> bool {
+    matches!(token, "NAMES" | "PKG_CONFIG" | "HEADERS" | "REQUIRED")
+}
+
+/// Resolve every `find_system_library` declaration.
+///
+/// Resolution uses `pkg-config` first and then scans standard include/library
+/// directories. Required-but-missing libraries are reported later by
+/// [`ensure_required_system_libraries`], which runs as part of preflight.
+pub fn resolve_system_libraries(makefile: &mut RMakefile) -> Result<()> {
+    for library in &mut makefile.system_libraries {
+        resolve_system_library(library);
+    }
+    Ok(())
+}
+
+fn resolve_system_library(library: &mut SystemLibrary) {
+    library.include_dirs.clear();
+    library.link_dirs.clear();
+    library.libs.clear();
+    library.compile_flags.clear();
+    library.link_args.clear();
+    library.found = false;
+
+    if let Some(package) = library.pkg_config.clone() {
+        if resolve_with_pkg_config(library, &package) {
+            return;
+        }
+    }
+    resolve_from_filesystem(library);
+}
+
+fn resolve_with_pkg_config(library: &mut SystemLibrary, package: &str) -> bool {
+    let output = match Command::new("pkg-config")
+        .arg("--cflags")
+        .arg("--libs")
+        .arg(package)
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return false,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tokens: Vec<&str> = stdout.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token == "-I" || token == "-L" || token == "-l" {
+            let Some(value) = tokens.get(index + 1) else {
+                break;
+            };
+            match token {
+                "-I" => library.include_dirs.push((*value).to_string()),
+                "-L" => library.link_dirs.push((*value).to_string()),
+                "-l" => library.libs.push((*value).to_string()),
+                _ => {}
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = token.strip_prefix("-I") {
+            library.include_dirs.push(value.to_string());
+        } else if let Some(value) = token.strip_prefix("-L") {
+            library.link_dirs.push(value.to_string());
+        } else if let Some(value) = token.strip_prefix("-l") {
+            library.libs.push(value.to_string());
+        } else if token.starts_with("-Wl,") || token == "-pthread" {
+            library.link_args.push(token.to_string());
+            library.compile_flags.push(token.to_string());
+        } else {
+            library.compile_flags.push(token.to_string());
+        }
+        index += 1;
+    }
+
+    dedup(&mut library.include_dirs);
+    dedup(&mut library.link_dirs);
+    dedup(&mut library.libs);
+    dedup(&mut library.compile_flags);
+    dedup(&mut library.link_args);
+    library.found = !library.libs.is_empty() || !library.link_args.is_empty();
+    library.found
+}
+
+fn resolve_from_filesystem(library: &mut SystemLibrary) {
+    let names = if library.names.is_empty() {
+        vec![library.name.clone()]
+    } else {
+        library.names.clone()
+    };
+    let include_dirs = standard_include_dirs();
+    let lib_dirs = standard_library_dirs();
+
+    let mut found_include_dirs = Vec::new();
+    for header in &library.headers {
+        let Some(directory) = include_dirs
+            .iter()
+            .find(|directory| directory.join(header).is_file())
+        else {
+            return;
+        };
+        found_include_dirs.push(directory.display().to_string());
+    }
+
+    let mut found_libs = Vec::new();
+    let mut found_link_dirs = Vec::new();
+    for name in &names {
+        if let Some((directory, link_name)) = find_library_file(&lib_dirs, name) {
+            found_libs.push(link_name);
+            found_link_dirs.push(directory.display().to_string());
+        }
+    }
+    if found_libs.is_empty() {
+        return;
+    }
+
+    dedup(&mut found_include_dirs);
+    dedup(&mut found_link_dirs);
+    dedup(&mut found_libs);
+    library.include_dirs = found_include_dirs;
+    library.link_dirs = found_link_dirs;
+    library.libs = found_libs;
+    library.found = true;
+}
+
+fn find_library_file(directories: &[PathBuf], name: &str) -> Option<(PathBuf, String)> {
+    let candidates = [
+        format!("lib{name}.so"),
+        format!("lib{name}.dylib"),
+        format!("lib{name}.a"),
+        format!("{name}.lib"),
+    ];
+    for directory in directories {
+        for candidate in &candidates {
+            if directory.join(candidate).is_file() {
+                return Some((directory.clone(), name.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn standard_include_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/local/include"),
+        PathBuf::from("/usr/include"),
+        PathBuf::from("/opt/homebrew/include"),
+        PathBuf::from("/opt/local/include"),
+        PathBuf::from("/usr/include/x86_64-linux-gnu"),
+        PathBuf::from("/usr/include/aarch64-linux-gnu"),
+    ];
+    add_env_paths(&mut dirs, "CPATH");
+    dedup_paths(&mut dirs);
+    dirs
+}
+
+fn standard_library_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/local/lib"),
+        PathBuf::from("/usr/local/lib64"),
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/usr/lib64"),
+        PathBuf::from("/opt/homebrew/lib"),
+        PathBuf::from("/opt/local/lib"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu"),
+        PathBuf::from("/usr/lib/aarch64-linux-gnu"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+    ];
+    add_env_paths(&mut dirs, "LIBRARY_PATH");
+    dedup_paths(&mut dirs);
+    dirs
+}
+
+fn add_env_paths(paths: &mut Vec<PathBuf>, variable: &str) {
+    if let Ok(value) = std::env::var(variable) {
+        paths.extend(std::env::split_paths(&value));
+    }
+}
+
+fn dedup(values: &mut Vec<String>) {
+    values.sort();
+    values.dedup();
+}
+
+fn dedup_paths(paths: &mut Vec<PathBuf>) {
+    paths.sort();
+    paths.dedup();
+}
+
+/// Fail with an actionable diagnostic when a `REQUIRED` system library was
+/// not resolved.
+pub fn ensure_required_system_libraries(makefile: &RMakefile) -> Result<()> {
+    for library in &makefile.system_libraries {
+        if !library.required || library.found {
+            continue;
+        }
+        let names = library.names.join(", ");
+        let pkg = library
+            .pkg_config
+            .as_deref()
+            .map(|package| format!("pkg-config '{package}'"))
+            .unwrap_or_else(|| "pkg-config (not requested)".to_string());
+        bail!(
+            "required system library '{}' was not found.\n\
+             Looked for names: {names}\n\
+             Tried: {pkg}\n\
+             Installation hints:\n\
+             \x20 Debian/Ubuntu: sudo apt install lib{}-dev\n\
+             \x20 macOS:         brew install {}\n\
+             \x20 Fedora:        sudo dnf install {}-devel",
+            library.name,
+            library.name,
+            library.name,
+            library.name
+        );
+    }
+    Ok(())
 }
 
 /// Ensure every link target and dependency refers to a declared target.
@@ -1307,5 +1838,144 @@ name = \"demo\"
     fn parse_toml_manifest_requires_project_table() {
         let error = parse_toml("[[bin]]\nname = \"app\"\n").unwrap_err();
         assert!(error.to_string().contains("missing a [project] table"));
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rmake-parser-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_add_subdirectory_and_workspace_members() {
+        let makefile = parse("add_subdirectory(core)\nadd_subdirectory(plugins)\n").unwrap();
+        assert_eq!(makefile.subdirectories, vec!["core", "plugins"]);
+
+        let toml = parse_toml("[workspace]\nmembers = [\"core\", \"plugins\"]\n").unwrap();
+        assert_eq!(toml.subdirectories, vec!["core", "plugins"]);
+        assert!(toml.project.is_none());
+    }
+
+    #[test]
+    fn parse_file_merges_nested_workspace_and_prefixes_sources() {
+        let root = temp_dir("nested-workspace");
+        std::fs::create_dir_all(root.join("core/src")).unwrap();
+        std::fs::create_dir_all(root.join("core/nested/src")).unwrap();
+        std::fs::write(
+            root.join("RMakefile"),
+            "project(ws EDITION 2021)\n\
+             add_subdirectory(core)\n\
+             add_rust_executable(app SOURCES src/main.rs)\n\
+             target_link_crates(app PRIVATE corelib)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("core/RMakefile"),
+            "add_subdirectory(nested)\n\
+             add_rust_library(corelib SOURCES src/lib.rs)\n\
+             target_include_directories(corelib PRIVATE include)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("core/nested/RMakefile"),
+            "add_rust_library(nestedlib SOURCES src/lib.rs)\n",
+        )
+        .unwrap();
+
+        let makefile = parse_file(root.join("RMakefile").to_str().unwrap()).unwrap();
+        assert_eq!(makefile.executables[0].name, "app");
+        assert_eq!(makefile.libraries.len(), 2);
+        let corelib = makefile
+            .libraries
+            .iter()
+            .find(|library| library.name == "corelib")
+            .unwrap();
+        assert_eq!(
+            Path::new(&corelib.sources[0]),
+            Path::new("core").join("src").join("lib.rs")
+        );
+        assert_eq!(
+            Path::new(&makefile.include_dirs[0].dirs[0]),
+            Path::new("core").join("include")
+        );
+        let nested = makefile
+            .libraries
+            .iter()
+            .find(|library| library.name == "nestedlib")
+            .unwrap();
+        assert_eq!(
+            Path::new(&nested.sources[0]),
+            Path::new("core").join("nested").join("src").join("lib.rs")
+        );
+        assert!(validate_references(&makefile, &[]).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_file_rejects_duplicate_targets_across_directories() {
+        let root = temp_dir("duplicate-workspace");
+        std::fs::create_dir_all(root.join("core/src")).unwrap();
+        std::fs::write(
+            root.join("RMakefile"),
+            "add_subdirectory(core)\nadd_rust_library(corelib SOURCES src/lib.rs)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("core/RMakefile"),
+            "add_rust_library(corelib SOURCES src/lib.rs)\n",
+        )
+        .unwrap();
+
+        let error = parse_file(root.join("RMakefile").to_str().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("duplicate target"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_find_system_library_options() {
+        let content =
+            "find_system_library(z NAMES z zlib PKG_CONFIG zlib HEADERS zlib.h REQUIRED)\n";
+        let makefile = parse(content).unwrap();
+        let library = &makefile.system_libraries[0];
+        assert_eq!(library.name, "z");
+        assert_eq!(library.names, vec!["z", "zlib"]);
+        assert_eq!(library.pkg_config.as_deref(), Some("zlib"));
+        assert_eq!(library.headers, vec!["zlib.h"]);
+        assert!(library.required);
+    }
+
+    #[test]
+    fn parse_find_system_library_requires_names() {
+        assert!(parse("find_system_library(z PKG_CONFIG zlib)\n").is_err());
+        assert!(parse("find_system_library(z NAMES)\n").is_err());
+        assert!(parse("find_system_library(z BOGUS x NAMES z)\n").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolves_system_library_with_filesystem_fallback() {
+        let mut makefile =
+            parse("find_system_library(m NAMES m HEADERS math.h REQUIRED)\n").unwrap();
+        resolve_system_libraries(&mut makefile).unwrap();
+        let library = &makefile.system_libraries[0];
+        assert!(library.found);
+        assert!(library.libs.iter().any(|lib| lib == "m"));
+        assert!(!library.include_dirs.is_empty());
+        assert!(ensure_required_system_libraries(&makefile).is_ok());
+    }
+
+    #[test]
+    fn missing_required_system_library_has_install_hints() {
+        let makefile =
+            parse("find_system_library(nope NAMES definitely_missing_rmake_lib REQUIRED)\n")
+                .unwrap();
+        let error = ensure_required_system_libraries(&makefile).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("required system library 'nope'"));
+        assert!(message.contains("Installation hints"));
+        assert!(message.contains("apt install"));
     }
 }
