@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.3.0";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",
@@ -31,6 +31,7 @@ Usage: rmake [COMMAND]
 Commands:
   build        Parse the RMakefile, run preflight checks, generate build.ninja and build with ninja
   check        Parse the RMakefile and run preflight checks without invoking ninja
+  test         Build and run test targets declared with add_rust_test
   clean-cache  Wipe the global library artifact cache (~/.rmake/cache by default)
   from-cargo   Convert a Cargo.toml project in the current directory into an RMakefile
   help         Print this message or the help of the given subcommand(s)
@@ -66,6 +67,21 @@ Options:
   -h, --help             Print help
 ";
 
+const TEST_HELP: &str = "\
+Build and run test targets declared with add_rust_test
+
+Usage: rmake test [OPTIONS]
+
+Options:
+  -f, --file <FILE>      [default: auto-discovered]
+      --release          Build tests with release profile settings
+      --linker <LINKER>  Use the given linker for test binaries
+      --target <TARGET>  Compile tests for the given target triple
+      --filter <PATTERN> Run only tests matching PATTERN
+      --no-run           Build test binaries without executing them
+  -h, --help             Print help
+";
+
 const FROM_CARGO_HELP: &str = "\
 Convert a Cargo.toml project in the current directory into an RMakefile
 
@@ -91,6 +107,14 @@ pub enum Commands {
         release: bool,
         linker: Option<String>,
         target: Option<String>,
+    },
+    Test {
+        file: Option<String>,
+        release: bool,
+        linker: Option<String>,
+        target: Option<String>,
+        filter: Option<String>,
+        no_run: bool,
     },
     CleanCache,
     FromCargo {
@@ -137,6 +161,21 @@ fn dispatch(command: Commands) -> Result<()> {
             linker.as_deref(),
             target.as_deref(),
         ),
+        Commands::Test {
+            file,
+            release,
+            linker,
+            target,
+            filter,
+            no_run,
+        } => run_test(
+            file.as_deref(),
+            release,
+            linker.as_deref(),
+            target.as_deref(),
+            filter.as_deref(),
+            no_run,
+        ),
         Commands::CleanCache => run_clean_cache(),
         Commands::FromCargo {
             output,
@@ -161,6 +200,7 @@ fn parse_args(args: &[String]) -> Result<Option<Commands>> {
         }
         "build" => parse_build(&args[1..]).map(Some),
         "check" => parse_check(&args[1..]).map(Some),
+        "test" => parse_test_command(&args[1..]).map(Some),
         "clean-cache" => parse_clean_cache(&args[1..]).map(Some),
         "from-cargo" => parse_from_cargo(&args[1..]).map(Some),
         other if other.starts_with('-') => {
@@ -187,6 +227,7 @@ fn parse_build(args: &[String]) -> Result<Commands> {
                 print!("{BUILD_HELP}");
                 std::process::exit(0);
             }
+            _ if argument.starts_with("-f=") => file = Some(argument["-f=".len()..].to_string()),
             _ if argument.starts_with("--file=") => {
                 file = Some(argument["--file=".len()..].to_string())
             }
@@ -225,6 +266,7 @@ fn parse_check(args: &[String]) -> Result<Commands> {
                 print!("{CHECK_HELP}");
                 std::process::exit(0);
             }
+            _ if argument.starts_with("-f=") => file = Some(argument["-f=".len()..].to_string()),
             _ if argument.starts_with("--file=") => {
                 file = Some(argument["--file=".len()..].to_string())
             }
@@ -243,6 +285,54 @@ fn parse_check(args: &[String]) -> Result<Commands> {
         release,
         linker,
         target,
+    })
+}
+
+fn parse_test_command(args: &[String]) -> Result<Commands> {
+    let mut file = None;
+    let mut release = false;
+    let mut linker = None;
+    let mut target = None;
+    let mut filter = None;
+    let mut no_run = false;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        match argument {
+            "-f" | "--file" => file = Some(take_value(args, &mut index, "--file")?),
+            "--release" => release = true,
+            "--linker" => linker = Some(take_value(args, &mut index, "--linker")?),
+            "--target" => target = Some(take_value(args, &mut index, "--target")?),
+            "--filter" => filter = Some(take_value(args, &mut index, "--filter")?),
+            "--no-run" => no_run = true,
+            "-h" | "--help" => {
+                print!("{TEST_HELP}");
+                std::process::exit(0);
+            }
+            _ if argument.starts_with("-f=") => file = Some(argument["-f=".len()..].to_string()),
+            _ if argument.starts_with("--file=") => {
+                file = Some(argument["--file=".len()..].to_string())
+            }
+            _ if argument.starts_with("--linker=") => {
+                linker = Some(argument["--linker=".len()..].to_string())
+            }
+            _ if argument.starts_with("--target=") => {
+                target = Some(argument["--target=".len()..].to_string())
+            }
+            _ if argument.starts_with("--filter=") => {
+                filter = Some(argument["--filter=".len()..].to_string())
+            }
+            other => bail!("unknown option '{other}' for 'test'\n\n{TEST_HELP}"),
+        }
+        index += 1;
+    }
+    Ok(Commands::Test {
+        file,
+        release,
+        linker,
+        target,
+        filter,
+        no_run,
     })
 }
 
@@ -370,12 +460,7 @@ fn register_fetched_crate(
     });
 }
 
-fn run_build(
-    file: Option<&str>,
-    release: bool,
-    linker: Option<&str>,
-    target: Option<&str>,
-) -> Result<()> {
+fn prepare_project(file: Option<&str>) -> Result<parser::RMakefile> {
     let file = resolve_build_file(file)?;
     let mut rmakefile = parser::parse_file(&file)?;
 
@@ -389,6 +474,77 @@ fn run_build(
 
     // Validate cross-references now that fetched crates are known targets.
     parser::validate_references(&rmakefile, &[])?;
+    Ok(rmakefile)
+}
+
+fn edition_of(rmakefile: &parser::RMakefile) -> &str {
+    rmakefile
+        .project
+        .as_ref()
+        .map(|project| project.edition.as_str())
+        .unwrap_or("2021")
+}
+
+fn cache_profile(release: bool, target: Option<&str>) -> String {
+    format!("{}-{}", profile_flag(release), target.unwrap_or("native"))
+}
+
+/// Resolve cache keys for every cacheable library in the project.
+fn library_cache_keys(
+    rmakefile: &parser::RMakefile,
+    edition: &str,
+    profile: &str,
+) -> Result<Vec<(String, String)>> {
+    let cache = cache::Cache::new()?;
+    let mut keys = Vec::new();
+    for library in rmakefile
+        .libraries
+        .iter()
+        .filter(|lib| lib.crate_type != "cdylib")
+    {
+        let key = cache::resolve_compile_key(
+            &cache,
+            &library.name,
+            edition,
+            &library.sources,
+            &compile_options_for(&library.name, rmakefile),
+            profile,
+        )?;
+        keys.push((library.name.clone(), key.hash));
+    }
+    Ok(keys)
+}
+
+/// Restore cached rlibs before ninja runs so unchanged libraries are skipped.
+fn restore_cached_libraries(keys: &[(String, String)]) -> Result<()> {
+    let cache = cache::Cache::new()?;
+    for (name, hash) in keys {
+        let output = format!("lib{name}.rlib");
+        cache.restore_library(name, hash, Path::new(&output))?;
+    }
+    Ok(())
+}
+
+/// Store freshly built rlibs after ninja runs. Libraries that were not part of
+/// this build are simply absent and are skipped.
+fn store_cached_libraries(keys: &[(String, String)]) -> Result<()> {
+    let cache = cache::Cache::new()?;
+    for (name, hash) in keys {
+        let built = format!("lib{name}.rlib");
+        if Path::new(&built).is_file() {
+            cache.store_library(name, hash, Path::new(&built))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_build(
+    file: Option<&str>,
+    release: bool,
+    linker: Option<&str>,
+    target: Option<&str>,
+) -> Result<()> {
+    let rmakefile = prepare_project(file)?;
 
     // Discover pre-built external crates (lib*.rlib) for --extern flags.
     // Declared targets are compiled by this RMakefile, so they must not be
@@ -402,56 +558,19 @@ fn run_build(
         target,
         &extern_libs,
         &[PathBuf::from(".")],
+        false,
     )?;
     maybe_log_linker_autodetection(linker);
 
-    let cache = cache::Cache::new()?;
-    let edition = rmakefile
-        .project
-        .as_ref()
-        .map(|project| project.edition.as_str())
-        .unwrap_or("2021");
-    let profile = format!("{}-{}", profile_flag(release), target.unwrap_or("native"));
-
-    // Restore any cached library artifacts before invoking ninja so an
-    // unchanged library is not recompiled. cdylib outputs are not rlibs, so
-    // they are never cached.
-    for library in rmakefile
-        .libraries
-        .iter()
-        .filter(|lib| lib.crate_type != "cdylib")
-    {
-        let hash = cache::compile_hash(
-            &library.name,
-            edition,
-            &library.sources,
-            &compile_options_for(&library.name, &rmakefile),
-            &profile,
-        );
-        let output = format!("lib{}.rlib", library.name);
-        cache.restore_library(&library.name, &hash, Path::new(&output))?;
-    }
+    let edition = edition_of(&rmakefile);
+    let profile = cache_profile(release, target);
+    let keys = library_cache_keys(&rmakefile, edition, &profile)?;
+    restore_cached_libraries(&keys)?;
 
     let ninja = generator::generate(&rmakefile, release, linker, target)?;
     std::fs::write(NINJA_FILE, ninja)?;
     executor::execute(NINJA_FILE)?;
-
-    // Store newly built library artifacts in the cache.
-    for library in rmakefile
-        .libraries
-        .iter()
-        .filter(|lib| lib.crate_type != "cdylib")
-    {
-        let hash = cache::compile_hash(
-            &library.name,
-            edition,
-            &library.sources,
-            &compile_options_for(&library.name, &rmakefile),
-            &profile,
-        );
-        let built = format!("lib{}.rlib", library.name);
-        cache.store_library(&library.name, &hash, Path::new(&built))?;
-    }
+    store_cached_libraries(&keys)?;
     Ok(())
 }
 
@@ -461,16 +580,7 @@ fn run_check(
     linker: Option<&str>,
     target: Option<&str>,
 ) -> Result<()> {
-    let file = resolve_build_file(file)?;
-    let mut rmakefile = parser::parse_file(&file)?;
-
-    // Fetch crates so references to them resolve during preflight.
-    let fetcher = fetcher::Fetcher::new()?;
-    for fetch in &rmakefile.fetches {
-        let fetched = fetcher.fetch(&fetch.name, &fetch.version)?;
-        register_fetched_crate(&mut rmakefile.libraries, fetched);
-    }
-    parser::validate_references(&rmakefile, &[])?;
+    let rmakefile = prepare_project(file)?;
 
     // Discover pre-built external crates (lib*.rlib) for --extern flags.
     let extern_libs = discover_extern_libs_excluding(&rmakefile);
@@ -482,8 +592,85 @@ fn run_check(
         target,
         &extern_libs,
         &[PathBuf::from(".")],
+        false,
     )?;
     maybe_log_linker_autodetection(linker);
+    Ok(())
+}
+
+fn run_test(
+    file: Option<&str>,
+    release: bool,
+    linker: Option<&str>,
+    target: Option<&str>,
+    filter: Option<&str>,
+    no_run: bool,
+) -> Result<()> {
+    let rmakefile = prepare_project(file)?;
+    if rmakefile.tests.is_empty() {
+        bail!("no test targets defined in the build file");
+    }
+
+    let extern_libs = discover_extern_libs_excluding(&rmakefile);
+    preflight::preflight(
+        &rmakefile,
+        release,
+        linker,
+        target,
+        &extern_libs,
+        &[PathBuf::from(".")],
+        true,
+    )?;
+    maybe_log_linker_autodetection(linker);
+
+    let edition = edition_of(&rmakefile);
+    let profile = cache_profile(release, target);
+    let keys = library_cache_keys(&rmakefile, edition, &profile)?;
+    restore_cached_libraries(&keys)?;
+
+    let ninja = generator::generate(&rmakefile, release, linker, target)?;
+    std::fs::write(NINJA_FILE, ninja)?;
+    let test_names: Vec<String> = rmakefile
+        .tests
+        .iter()
+        .map(|test| test.name.clone())
+        .collect();
+    executor::execute_targets(NINJA_FILE, &test_names)?;
+    store_cached_libraries(&keys)?;
+
+    if no_run {
+        eprintln!("rmake: built test binaries: {}", test_names.join(", "));
+        return Ok(());
+    }
+    run_test_binaries(&rmakefile, filter)
+}
+
+fn run_test_binaries(rmakefile: &parser::RMakefile, filter: Option<&str>) -> Result<()> {
+    for test in &rmakefile.tests {
+        let mut binary = PathBuf::from(".");
+        binary.push(&test.name);
+        if !binary.exists() {
+            let with_exe = binary.with_extension("exe");
+            if with_exe.exists() {
+                binary = with_exe;
+            }
+        }
+        if !binary.exists() {
+            bail!("test binary '{}' was not produced", binary.display());
+        }
+
+        let mut command = Command::new(&binary);
+        if let Some(pattern) = filter {
+            command.arg(pattern);
+        }
+        let status = command
+            .status()
+            .map_err(|error| anyhow!("failed to run test '{}': {error}", test.name))?;
+        if !status.success() {
+            let code = status.code().unwrap_or(1);
+            std::process::exit(code);
+        }
+    }
     Ok(())
 }
 
@@ -597,6 +784,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_test_options() {
+        let parsed = parse_args(&args(&[
+            "test",
+            "--release",
+            "--filter",
+            "math",
+            "--no-run",
+            "-f",
+            "Custom",
+        ]))
+        .unwrap()
+        .unwrap();
+        match parsed {
+            Commands::Test {
+                file,
+                release,
+                filter,
+                no_run,
+                ..
+            } => {
+                assert_eq!(file.as_deref(), Some("Custom"));
+                assert!(release);
+                assert_eq!(filter.as_deref(), Some("math"));
+                assert!(no_run);
+            }
+            _ => panic!("expected test"),
+        }
+    }
+
+    #[test]
+    fn parses_short_file_equals() {
+        let parsed = parse_args(&args(&["build", "-f=Build.file"]))
+            .unwrap()
+            .unwrap();
+        match parsed {
+            Commands::Build { file, .. } => assert_eq!(file.as_deref(), Some("Build.file")),
+            _ => panic!("expected build"),
+        }
+    }
+
+    #[test]
     fn parses_from_cargo_options() {
         let parsed = parse_args(&args(&[
             "from-cargo",
@@ -634,6 +862,8 @@ mod tests {
         assert!(parse_args(&args(&["bogus"])).is_err());
         assert!(parse_args(&args(&["build", "--bogus"])).is_err());
         assert!(parse_args(&args(&["build", "--file"])).is_err());
+        assert!(parse_args(&args(&["test", "--bogus"])).is_err());
+        assert!(parse_args(&args(&["test", "--filter"])).is_err());
         assert!(parse_args(&args(&["from-cargo", "--output"])).is_err());
     }
 
@@ -661,6 +891,16 @@ mod tests {
     fn run_rmake_build(directory: &Path) -> std::process::Output {
         Command::new(rmake_binary())
             .arg("build")
+            .current_dir(directory)
+            .env("RMAKE_CACHE_DIR", directory.join("cache"))
+            .output()
+            .unwrap()
+    }
+
+    fn run_rmake_test(directory: &Path, extra_args: &[&str]) -> std::process::Output {
+        Command::new(rmake_binary())
+            .arg("test")
+            .args(extra_args)
             .current_dir(directory)
             .env("RMAKE_CACHE_DIR", directory.join("cache"))
             .output()
@@ -769,6 +1009,115 @@ mod tests {
             ),
             "stderr: {stderr}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runs_rust_test_targets() {
+        let dir = test_dir("rust-tests");
+        std::fs::write(
+            dir.join("RMakefile"),
+            "project(test_demo EDITION 2021)\nadd_rust_library(math_lib SOURCES src/math.rs)\nadd_rust_test(math_tests SOURCES tests/math.rs)\ntarget_link_crates(math_tests PRIVATE math_lib)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(
+            dir.join("src/math.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tests/math.rs"),
+            "use math_lib::add;\n#[test]\nfn adds_numbers() { assert_eq!(add(2, 3), 5); }\n#[test]\nfn adds_negative_numbers() { assert_eq!(add(-2, -3), -5); }\n",
+        )
+        .unwrap();
+
+        let no_run = run_rmake_test(&dir, &["--no-run"]);
+        assert!(
+            no_run.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&no_run.stderr)
+        );
+        assert_binary_exists(&dir, "math_tests");
+        assert!(!String::from_utf8_lossy(&no_run.stdout).contains("running"));
+
+        let filtered = run_rmake_test(&dir, &["--filter", "adds_numbers"]);
+        let stdout = String::from_utf8_lossy(&filtered.stdout);
+        assert!(
+            filtered.status.success(),
+            "stderr: {}\nstdout: {stdout}",
+            String::from_utf8_lossy(&filtered.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "stdout: {stdout}");
+        assert!(stdout.contains("1 filtered out"), "stdout: {stdout}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_changes_recompile_c_sources() {
+        if Command::new("gcc").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = test_dir("c-header-depfile");
+        std::fs::write(
+            dir.join("RMakefile"),
+            "project(c_header_demo EDITION 2021)\nadd_c_library(c_math SOURCES c_src/math_utils.c)\ntarget_include_directories(c_math PRIVATE include)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("c_src")).unwrap();
+        std::fs::create_dir_all(dir.join("include")).unwrap();
+        std::fs::write(
+            dir.join("c_src/math_utils.c"),
+            "#include \"value.h\"\nint math_value(void) { return VALUE; }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("include/value.h"), "#define VALUE 1\n").unwrap();
+
+        let first = run_rmake_build(&dir);
+        assert!(
+            first.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert!(String::from_utf8_lossy(&first.stdout).contains("CC c_src/math_utils.o"));
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(dir.join("include/value.h"), "#define VALUE 2\n").unwrap();
+
+        let second = run_rmake_build(&dir);
+        let stdout = String::from_utf8_lossy(&second.stdout);
+        assert!(
+            second.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert!(stdout.contains("CC c_src/math_utils.o"), "stdout: {stdout}");
+        assert!(stdout.contains("AR libc_math.a"), "stdout: {stdout}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn propagates_failing_test_exit_code() {
+        let dir = test_dir("failing-test");
+        std::fs::write(
+            dir.join("RMakefile"),
+            "project(failing_demo EDITION 2021)\nadd_rust_test(failing_tests SOURCES tests/fail.rs)\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(
+            dir.join("tests/fail.rs"),
+            "#[test]\nfn fails() { assert!(false); }\n",
+        )
+        .unwrap();
+
+        let output = run_rmake_test(&dir, &[]);
+        assert_eq!(output.status.code(), Some(101));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("FAILED"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

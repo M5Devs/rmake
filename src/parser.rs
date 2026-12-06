@@ -16,6 +16,16 @@ pub struct RustExecutable {
     pub sources: Vec<String>,
 }
 
+/// A single `add_rust_test(<name> SOURCES <files...>)` target.
+///
+/// Test targets are compiled with `rustc --test` and produce a standalone
+/// test harness binary.
+#[derive(Debug, Clone)]
+pub struct RustTest {
+    pub name: String,
+    pub sources: Vec<String>,
+}
+
 /// A single `add_rust_library(<name> SOURCES <files...>)` target.
 ///
 /// Libraries are compiled as `rlib` crate types by default, or as
@@ -108,6 +118,7 @@ pub struct RMakefile {
     pub project: Option<Project>,
     pub executables: Vec<RustExecutable>,
     pub libraries: Vec<RustLibrary>,
+    pub tests: Vec<RustTest>,
     pub c_libraries: Vec<CLibrary>,
     pub cpp_libraries: Vec<CppLibrary>,
     pub links: Vec<LinkCrates>,
@@ -124,6 +135,7 @@ pub struct RMakefile {
 /// - `project(<name> EDITION <edition>)`
 /// - `add_rust_executable(<target_name> SOURCES <files...>)`
 /// - `add_rust_library(<target_name> SOURCES <files...>)`
+/// - `add_rust_test(<target_name> SOURCES <files...>)`
 /// - `add_rust_cdylib(<target_name> SOURCES <files...>)`
 /// - `add_c_library(<target_name> SOURCES <files...>)`
 /// - `add_cpp_library(<target_name> SOURCES <files...>)`
@@ -159,6 +171,9 @@ pub fn parse(content: &str) -> Result<RMakefile> {
             }
             "add_rust_library" => {
                 makefile.libraries.push(parse_library(args, lineno + 1)?);
+            }
+            "add_rust_test" => {
+                makefile.tests.push(parse_test(args, lineno + 1)?);
             }
             "add_rust_cdylib" => {
                 let mut library = parse_library(args, lineno + 1)?;
@@ -310,8 +325,25 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
         }
     }
 
-    if makefile.executables.is_empty() && makefile.libraries.is_empty() {
-        bail!("RMake.toml defines no [[bin]] or [[lib]] targets");
+    if let Some(tests) = root.get("test").and_then(crate::toml::Value::as_array) {
+        for (index, test) in tests.iter().enumerate() {
+            let table = test
+                .as_table()
+                .ok_or_else(|| anyhow!("[[test]] entry {} must be a table", index + 1))?;
+            let name = table
+                .get("name")
+                .and_then(crate::toml::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}_test", project_name.replace('-', "_")));
+            let sources = sources_from(table.get("sources"))
+                .unwrap_or_else(|| vec![format!("tests/{name}.rs")]);
+            makefile.tests.push(RustTest { name, sources });
+        }
+    }
+
+    if makefile.executables.is_empty() && makefile.libraries.is_empty() && makefile.tests.is_empty()
+    {
+        bail!("RMake.toml defines no [[bin]], [[lib]], or [[test]] targets");
     }
 
     let mut dependencies = Vec::new();
@@ -340,6 +372,7 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                     .iter()
                     .map(|library| library.name.clone()),
             )
+            .chain(makefile.tests.iter().map(|test| test.name.clone()))
             .collect();
         for target in targets {
             makefile.links.push(LinkCrates {
@@ -443,6 +476,32 @@ fn parse_executable(args: &str, lineno: usize) -> Result<RustExecutable> {
         );
     }
     Ok(RustExecutable {
+        name: tokens[0].to_string(),
+        sources,
+    })
+}
+
+/// Parse the arguments of an `add_rust_test(...)` directive.
+fn parse_test(args: &str, lineno: usize) -> Result<RustTest> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let sources_idx = tokens
+        .iter()
+        .position(|token| *token == "SOURCES")
+        .ok_or_else(|| anyhow!("expected SOURCES in add_rust_test at line {lineno}"))?;
+    if sources_idx != 1 {
+        bail!("expected '<name> SOURCES <files...>' at line {lineno}");
+    }
+    let sources: Vec<String> = tokens[sources_idx + 1..]
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    if sources.is_empty() {
+        bail!(
+            "no sources listed for test '{}' at line {lineno}",
+            tokens[0]
+        );
+    }
+    Ok(RustTest {
         name: tokens[0].to_string(),
         sources,
     })
@@ -657,6 +716,7 @@ pub fn validate_references(makefile: &RMakefile, extra_targets: &[&str]) -> Resu
         .iter()
         .map(|e| e.name.as_str())
         .chain(makefile.libraries.iter().map(|l| l.name.as_str()))
+        .chain(makefile.tests.iter().map(|t| t.name.as_str()))
         .chain(makefile.c_libraries.iter().map(|l| l.name.as_str()))
         .chain(makefile.cpp_libraries.iter().map(|l| l.name.as_str()))
         .chain(makefile.fetches.iter().map(|f| f.name.as_str()))
@@ -778,6 +838,36 @@ add_rust_executable(hello SOURCES src/main.rs) # inline comment
     #[test]
     fn parse_library_no_sources_fails() {
         assert!(parse("add_rust_library(lib_a SOURCES)\n").is_err());
+    }
+
+    #[test]
+    fn parse_test_target() {
+        let content =
+            "project(calc EDITION 2021)\nadd_rust_test(math_tests SOURCES tests/math.rs tests/more.rs)\n";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.tests.len(), 1);
+        assert_eq!(makefile.tests[0].name, "math_tests");
+        assert_eq!(
+            makefile.tests[0].sources,
+            vec!["tests/math.rs", "tests/more.rs"]
+        );
+    }
+
+    #[test]
+    fn parse_test_target_no_sources_fails() {
+        assert!(parse("add_rust_test(math_tests SOURCES)\n").is_err());
+        assert!(parse("add_rust_test(math_tests)\n").is_err());
+    }
+
+    #[test]
+    fn parse_test_target_can_be_link_target() {
+        let content = "\
+add_rust_library(math_lib SOURCES src/math.rs)
+add_rust_test(math_tests SOURCES tests/math.rs)
+target_link_crates(math_tests PRIVATE math_lib)
+";
+        let makefile = parse(content).unwrap();
+        assert!(validate_references(&makefile, &[]).is_ok());
     }
 
     #[test]
@@ -1158,6 +1248,42 @@ anyhow = { version = \"1\" }
         assert_eq!(makefile.links.len(), 2);
         assert_eq!(makefile.links[0].dependencies.len(), 2);
         assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_toml_manifest_maps_test_targets_and_dependencies() {
+        let content = "\
+[project]
+name = \"demo\"
+
+[[test]]
+name = \"math_tests\"
+sources = [\"tests/math.rs\"]
+
+[dependencies]
+itoa = \"1\"
+";
+        let makefile = parse_toml(content).unwrap();
+        assert_eq!(makefile.tests.len(), 1);
+        assert_eq!(makefile.tests[0].name, "math_tests");
+        assert_eq!(makefile.tests[0].sources, vec!["tests/math.rs"]);
+        assert_eq!(makefile.links.len(), 1);
+        assert_eq!(makefile.links[0].target, "math_tests");
+        assert_eq!(makefile.links[0].dependencies, vec!["itoa"]);
+        assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_toml_manifest_defaults_test_name_and_source() {
+        let content = "\
+[project]
+name = \"demo\"
+
+[[test]]
+";
+        let makefile = parse_toml(content).unwrap();
+        assert_eq!(makefile.tests[0].name, "demo_test");
+        assert_eq!(makefile.tests[0].sources, vec!["tests/demo_test.rs"]);
     }
 
     #[test]

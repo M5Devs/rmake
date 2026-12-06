@@ -2,15 +2,37 @@ use crate::error::Result;
 use crate::hash::sha256_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// Subdirectory under the cache dir that holds cached library artifacts.
 const LIBS_SUBDIR: &str = "libs";
+
+/// Subdirectory under the cache dir that holds mtime/size fingerprints.
+const META_SUBDIR: &str = "meta";
+
+/// How a compile key was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileKeySource {
+    /// The source metadata (mtime + size) and flags matched a stored
+    /// fingerprint, so the content hash was not recomputed.
+    Metadata,
+    /// Source contents were read and hashed.
+    Content,
+}
+
+/// A resolved cache key for a library build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileKey {
+    pub hash: String,
+    pub source: CompileKeySource,
+}
 
 /// Global library artifact cache.
 ///
 /// Lives under `~/.rmake/cache/` by default, or at the path given by the
 /// `RMAKE_CACHE_DIR` environment variable. Cached library artifacts are stored
-/// as `~/.rmake/cache/libs/<crate_name>-<hash>.rlib`.
+/// as `~/.rmake/cache/libs/<crate_name>-<hash>.rlib`, and lightweight
+/// fingerprints as `~/.rmake/cache/meta/<crate_name>-<fingerprint>.meta`.
 pub struct Cache {
     dir: PathBuf,
 }
@@ -37,10 +59,51 @@ impl Cache {
         self.dir.join(LIBS_SUBDIR)
     }
 
+    /// Returns `~/.rmake/cache/meta`.
+    pub fn meta_dir(&self) -> PathBuf {
+        self.dir.join(META_SUBDIR)
+    }
+
     /// Returns the cache path for a library artifact, formatted as
     /// {dir}/libs/{crate_name}-{hash}.rlib where dir is the cache directory.
     pub fn cache_path(&self, crate_name: &str, hash: &str) -> PathBuf {
         self.libs_dir().join(format!("{crate_name}-{hash}.rlib"))
+    }
+
+    /// Returns the metadata path for a source fingerprint.
+    pub fn meta_path(&self, crate_name: &str, fingerprint: &str) -> PathBuf {
+        self.meta_dir()
+            .join(format!("{crate_name}-{fingerprint}.meta"))
+    }
+
+    /// Read the content hash recorded for a fingerprint, if any.
+    fn read_meta_hash(&self, crate_name: &str, fingerprint: &str) -> Option<String> {
+        let content = fs::read_to_string(self.meta_path(crate_name, fingerprint)).ok()?;
+        let hash = content
+            .lines()
+            .find_map(|line| line.strip_prefix("hash="))?
+            .trim();
+        if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Some(hash.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Record the content hash and source stamps associated with a fingerprint.
+    fn write_meta(
+        &self,
+        crate_name: &str,
+        fingerprint: &str,
+        details: &str,
+        hash: &str,
+    ) -> Result<()> {
+        let path = self.meta_path(crate_name, fingerprint);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, format!("{details}hash={hash}\n"))?;
+        Ok(())
     }
 
     /// Restore a cached `.rlib` to `output` if one exists for `hash`.
@@ -97,19 +160,14 @@ fn default_cache_dir() -> PathBuf {
     PathBuf::from(home).join(".rmake").join("cache")
 }
 
-/// Compute a SHA-256 content hash identifying a library build.
-///
-/// The hash covers the crate name, edition, profile, compile flags, and the
-/// contents of every source file, so any change to those inputs produces a new
-/// cache key.
-pub fn compile_hash(
+/// Append the inputs common to both cache keys.
+fn push_key_header(
+    data: &mut Vec<u8>,
     crate_name: &str,
     edition: &str,
-    sources: &[String],
     compile_options: &[String],
     profile: &str,
-) -> String {
-    let mut data = Vec::new();
+) {
     data.extend_from_slice(crate_name.as_bytes());
     data.push(0);
     data.extend_from_slice(edition.as_bytes());
@@ -120,7 +178,79 @@ pub fn compile_hash(
         data.extend_from_slice(flag.as_bytes());
         data.push(0);
     }
+}
+
+/// Source metadata captured for a fingerprint.
+struct MetadataStamp {
+    fingerprint: String,
+    details: String,
+}
+
+/// Compute a lightweight SHA-256 fingerprint from source metadata only.
+///
+/// Returns `None` when any source is missing or its modification time is
+/// unavailable. The fingerprint covers the crate name, edition, profile,
+/// compiler flags, source paths, sizes, and mtimes in nanoseconds.
+fn metadata_stamp(
+    crate_name: &str,
+    edition: &str,
+    sources: &[String],
+    compile_options: &[String],
+    profile: &str,
+) -> Option<MetadataStamp> {
+    let mut data = Vec::new();
+    push_key_header(&mut data, crate_name, edition, compile_options, profile);
+    let mut details = String::new();
     for source in sources {
+        let metadata = fs::metadata(source).ok()?;
+        let modified = metadata.modified().ok()?;
+        let mtime_nanos = modified.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        data.extend_from_slice(source.as_bytes());
+        data.push(0);
+        data.extend_from_slice(&mtime_nanos.to_le_bytes());
+        data.push(0);
+        data.extend_from_slice(&metadata.len().to_le_bytes());
+        data.push(0);
+        details.push_str(&format!(
+            "source={source}\nmtime_ns={mtime_nanos}\nsize={}\n",
+            metadata.len()
+        ));
+    }
+    Some(MetadataStamp {
+        fingerprint: sha256_hex(&data),
+        details,
+    })
+}
+
+/// Return only the fingerprint from [`metadata_stamp`].
+pub fn metadata_fingerprint(
+    crate_name: &str,
+    edition: &str,
+    sources: &[String],
+    compile_options: &[String],
+    profile: &str,
+) -> Option<String> {
+    metadata_stamp(crate_name, edition, sources, compile_options, profile)
+        .map(|stamp| stamp.fingerprint)
+}
+
+/// Compute a SHA-256 content hash identifying a library build.
+///
+/// The hash covers the crate name, edition, profile, compile flags, and the
+/// path and contents of every source file, so any change to those inputs
+/// produces a new cache key.
+pub fn compile_hash(
+    crate_name: &str,
+    edition: &str,
+    sources: &[String],
+    compile_options: &[String],
+    profile: &str,
+) -> String {
+    let mut data = Vec::new();
+    push_key_header(&mut data, crate_name, edition, compile_options, profile);
+    for source in sources {
+        data.extend_from_slice(source.as_bytes());
+        data.push(0);
         if let Ok(content) = fs::read(source) {
             data.extend_from_slice(&content);
         }
@@ -129,12 +259,59 @@ pub fn compile_hash(
     sha256_hex(&data)
 }
 
+/// Resolve a cache key using the two-phase strategy.
+///
+/// If the source metadata matches a stored fingerprint, return the recorded
+/// content hash without reading any source file. Otherwise fall back to
+/// [`compile_hash`] and remember the mapping.
+pub fn resolve_compile_key(
+    cache: &Cache,
+    crate_name: &str,
+    edition: &str,
+    sources: &[String],
+    compile_options: &[String],
+    profile: &str,
+) -> Result<CompileKey> {
+    let stamp = metadata_stamp(crate_name, edition, sources, compile_options, profile);
+    if let Some(stamp) = &stamp {
+        if let Some(hash) = cache.read_meta_hash(crate_name, &stamp.fingerprint) {
+            return Ok(CompileKey {
+                hash,
+                source: CompileKeySource::Metadata,
+            });
+        }
+    }
+
+    let hash = compile_hash(crate_name, edition, sources, compile_options, profile);
+    if let Some(stamp) = stamp {
+        // Only record the mapping when the metadata did not change while the
+        // contents were being hashed.
+        let unchanged = metadata_stamp(crate_name, edition, sources, compile_options, profile)
+            .map(|fresh| fresh.fingerprint)
+            .as_deref()
+            == Some(stamp.fingerprint.as_str());
+        if unchanged {
+            cache.write_meta(crate_name, &stamp.fingerprint, &stamp.details, &hash)?;
+        }
+    }
+    Ok(CompileKey {
+        hash,
+        source: CompileKeySource::Content,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+    use std::time::Duration;
 
     fn test_cache_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(name)
+        let dir =
+            std::env::temp_dir().join(format!("rmake-cache-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
@@ -160,11 +337,64 @@ mod tests {
     }
 
     #[test]
-    fn cache_store_and_restore_roundtrip() -> Result<()> {
-        let dir = test_cache_dir("rmake-cache-test-roundtrip");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
+    fn fast_metadata_hit_skips_content_hash() -> Result<()> {
+        let dir = test_cache_dir("fast-hit");
+        let cache = Cache::new_in(dir.join("cache"))?;
+        let source = dir.join("lib.rs");
+        fs::write(&source, "pub fn value() -> u32 { 1 }\n")?;
+        let sources = vec![source.to_string_lossy().to_string()];
+        let opts: Vec<String> = Vec::new();
 
+        let first = resolve_compile_key(&cache, "demo", "2021", &sources, &opts, "debug")?;
+        assert_eq!(first.source, CompileKeySource::Content);
+        let meta_path = cache.meta_path(
+            "demo",
+            &metadata_fingerprint("demo", "2021", &sources, &opts, "debug").unwrap(),
+        );
+        assert!(meta_path.is_file());
+        let meta = fs::read_to_string(&meta_path)?;
+        assert!(meta.contains("mtime_ns="));
+        assert!(meta.contains("size="));
+        assert!(meta.contains(&format!("hash={}", first.hash)));
+
+        // The metadata fingerprint is enough for a fast hit; the artifact is
+        // not consulted while resolving the key.
+        let second = resolve_compile_key(&cache, "demo", "2021", &sources, &opts, "debug")?;
+        assert_eq!(second.source, CompileKeySource::Metadata);
+        assert_eq!(second.hash, first.hash);
+
+        // Flag changes invalidate the fingerprint.
+        let third = resolve_compile_key(
+            &cache,
+            "demo",
+            "2021",
+            &sources,
+            &["-C".to_string(), "opt-level=2".to_string()],
+            "debug",
+        )?;
+        assert_eq!(third.source, CompileKeySource::Content);
+        assert_ne!(third.hash, first.hash);
+
+        // Content/metadata changes invalidate the fingerprint too.
+        thread::sleep(Duration::from_millis(5));
+        fs::write(&source, "pub fn value() -> u32 { 2 }\n")?;
+        let fourth = resolve_compile_key(&cache, "demo", "2021", &sources, &opts, "debug")?;
+        assert_eq!(fourth.source, CompileKeySource::Content);
+        assert_ne!(fourth.hash, first.hash);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_source_skips_metadata_fingerprint() {
+        let sources = vec!["definitely-missing-source.rs".to_string()];
+        assert!(metadata_fingerprint("demo", "2021", &sources, &[], "debug").is_none());
+    }
+
+    #[test]
+    fn cache_store_and_restore_roundtrip() -> Result<()> {
+        let dir = test_cache_dir("roundtrip");
         let cache = Cache::new_in(dir.clone())?;
         let built = dir.join("libmy_utils.rlib");
         fs::write(&built, b"fake-rlib-content")?;
@@ -184,12 +414,14 @@ mod tests {
 
     #[test]
     fn cache_key_structure() -> Result<()> {
-        let dir = test_cache_dir("rmake-cache-test-key");
-        let _ = fs::remove_dir_all(&dir);
-
+        let dir = test_cache_dir("key");
         let cache = Cache::new_in(dir.clone())?;
         let expected = cache.cache_path("my_utils", "deadbeef");
         assert_eq!(expected, cache.libs_dir().join("my_utils-deadbeef.rlib"));
+        assert_eq!(
+            cache.meta_path("my_utils", "deadbeef"),
+            cache.meta_dir().join("my_utils-deadbeef.meta")
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -197,18 +429,19 @@ mod tests {
 
     #[test]
     fn clean_cache_wipes_directory() -> Result<()> {
-        let dir = test_cache_dir("rmake-cache-test-clean");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-
+        let dir = test_cache_dir("clean");
         let cache = Cache::new_in(dir.clone())?;
         let libs = cache.libs_dir();
+        let meta = cache.meta_dir();
         fs::create_dir_all(&libs)?;
+        fs::create_dir_all(&meta)?;
         fs::write(libs.join("my_utils-abc.rlib"), b"cached")?;
+        fs::write(meta.join("my_utils-abc.meta"), b"hash")?;
         assert!(libs.join("my_utils-abc.rlib").exists());
 
         cache.clean()?;
         assert!(!libs.join("my_utils-abc.rlib").exists());
+        assert!(!meta.join("my_utils-abc.meta").exists());
         assert!(cache.dir.exists()); // cache dir itself is recreated empty
 
         let _ = fs::remove_dir_all(&dir);

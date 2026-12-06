@@ -3,9 +3,17 @@ use std::process::Command;
 
 /// Invoke `ninja -f <build_file>` and surface any failure.
 pub fn execute(build_file: &str) -> Result<()> {
-    let status = Command::new("ninja")
-        .arg("-f")
-        .arg(build_file)
+    execute_targets(build_file, &[])
+}
+
+/// Invoke `ninja -f <build_file> <targets...>` and surface any failure.
+pub fn execute_targets(build_file: &str, targets: &[String]) -> Result<()> {
+    let mut command = Command::new("ninja");
+    command.arg("-f").arg(build_file);
+    for target in targets {
+        command.arg(target);
+    }
+    let status = command
         .status()
         .map_err(|error| anyhow!("failed to start ninja: {error}"))?;
 

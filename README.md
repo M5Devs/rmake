@@ -9,6 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -56,12 +57,13 @@ single crate:
 RMake takes a different route. It is a thin, explicit build orchestrator:
 
 1. **Parse** a small, readable `RMakefile`.
-2. **Pre-flight** every target with `rustc --emit=metadata` in dependency order,
-   so syntax and type errors fail in seconds.
+2. **Pre-flight** every target with `rustc --emit=metadata` in dependency layers,
+   checking independent targets concurrently so syntax and type errors fail in
+   seconds.
 3. **Generate** a `build.ninja` DAG with exact inputs, outputs, and flags.
 4. **Execute** it with Ninja, the fastest widely used DAG executor.
-5. **Cache** compiled rlibs globally by content hash, so another project with the
-   same inputs gets the artifact for free.
+5. **Cache** compiled rlibs globally by content hash, with an mtime-first fast
+   path that skips re-reading unchanged sources.
 
 The result is a build that is easy to read, hard to get wrong, and fast in the
 places Cargo is slow.
@@ -75,9 +77,11 @@ semantics. You get Ninja's maturity without writing Ninja by hand.
 ### Pre-flight beats "failed after two hours"
 
 Before Ninja starts, RMake compiles metadata for every target in dependency
-order. Missing imports, type mismatches, bad macros, and malformed modules are
-reported immediately, with the same diagnostics you expect from `rustc`. Only
-after every target passes does the real build begin.
+order. Targets with no dependency between them are checked in parallel, layer by
+layer, while a dependent target waits for its library's metadata. Missing imports,
+type mismatches, bad macros, and malformed modules are reported immediately, with
+the same diagnostics you expect from `rustc`. Only after every target passes does
+the real build begin.
 
 ### C and C++ are first-class
 
@@ -96,7 +100,9 @@ target_link_system_libraries(demo PRIVATE m)
 ```
 
 RMake compiles the C sources with `gcc`, archives them with `ar`, and passes the
-right `-L`, `-l`, and include flags to `rustc`.
+right `-L`, `-l`, and include flags to `rustc`. Both `gcc` and `g++` emit
+`-MMD` depfiles, so editing an included `.h`/`.hpp` rebuilds the dependent
+objects and re-archives the library.
 
 ### One command from Cargo
 
@@ -252,8 +258,8 @@ RMake writes `build.ninja` next to the `RMakefile` and runs Ninja. Add
 
 ### Build-file discovery
 
-`rmake build` and `rmake check` search the current directory when `-f/--file`
-is not given. The first match wins:
+`rmake build`, `rmake check`, and `rmake test` search the current directory when
+`-f/--file` is not given. The first match wins:
 
 1. `RMakefile`
 2. `RMakeLists.txt`
@@ -288,13 +294,18 @@ name = "math_lib"
 sources = ["src/math.rs"]
 crate-type = "rlib"
 
+[[test]]
+name = "math_tests"
+sources = ["tests/math.rs"]
+
 [dependencies]
 itoa = "1"
 ```
 
-`[[bin]]` and `[[lib]]` are arrays of tables, so a manifest can declare several
-targets. `[dependencies]` accepts a version string or a table with a `version`
-key; each dependency is fetched and linked into every declared target.
+`[[bin]]`, `[[lib]]`, and `[[test]]` are arrays of tables, so a manifest can
+declare several targets. `[dependencies]` accepts a version string or a table
+with a `version` key; each dependency is fetched and linked into every declared
+target.
 
 ### Release and check
 
@@ -312,6 +323,26 @@ project(calc_app EDITION 2021)
 add_rust_library(math_lib SOURCES src/math.rs)
 add_rust_executable(calc SOURCES src/main.rs)
 target_link_crates(calc PRIVATE math_lib)
+```
+
+### Native tests
+
+Declare a test target with `add_rust_test`. RMake compiles it with `rustc --test`,
+runs the resulting harness, forwards its output, and exits with the harness's exit
+code.
+
+```rmake
+project(calc_app EDITION 2021)
+
+add_rust_library(math_lib SOURCES src/math.rs)
+add_rust_test(math_tests SOURCES tests/math.rs)
+target_link_crates(math_tests PRIVATE math_lib)
+```
+
+```bash
+rmake test                          # build and run every test target
+rmake test --filter math            # pass a filter pattern to the harness
+rmake test --no-run                 # build test binaries without running them
 ```
 
 ### Fetch a crate
@@ -366,6 +397,10 @@ rmake clean-cache
 The cache lives at `~/.rmake/cache` by default. Override it with
 `RMAKE_CACHE_DIR=/path/to/cache`. It stores downloaded `.crate` files, extracted
 sources, resolved version requirements, and content-addressed `.rlib` artifacts.
+Cache keys are resolved in two phases: a stored mtime+size fingerprint is checked
+first, and only when it misses does RMake read and hash source contents. Each
+`meta` file records `source=`, `mtime_ns=`, `size=`, and `hash=` lines; artifacts
+live under `libs/`.
 
 ---
 
@@ -379,6 +414,9 @@ sources, resolved version requirements, and content-addressed `.rlib` artifacts.
 | `rmake build --linker <name>` | Use `mold`, `lld`, or another linker. |
 | `rmake build -f <file>` | Use a specific build file (default: auto-discovered). |
 | `rmake check` | Parse and pre-flight only; no Ninja invocation. |
+| `rmake test` | Build and run targets declared with `add_rust_test`. |
+| `rmake test --filter <pattern>` | Run only matching test cases. |
+| `rmake test --no-run` | Build test binaries without running them. |
 | `rmake from-cargo` | Convert `Cargo.toml` in the current directory to `RMakefile`. |
 | `rmake clean-cache` | Delete the global artifact cache. |
 
@@ -389,6 +427,7 @@ sources, resolved version requirements, and content-addressed `.rlib` artifacts.
 | `project(<name> EDITION <edition>)` | Set the project name and Rust edition. |
 | `add_rust_executable(<name> SOURCES <files...>)` | Build a Rust binary. |
 | `add_rust_library(<name> SOURCES <files...>)` | Build an `rlib`. |
+| `add_rust_test(<name> SOURCES <files...>)` | Build a `rustc --test` harness binary. |
 | `add_rust_cdylib(<name> SOURCES <files...>)` | Build a C ABI shared library (`.wasm` on wasm). |
 | `add_c_library(<name> SOURCES <files...>)` | Compile and archive C sources. |
 | `add_cpp_library(<name> SOURCES <files...>)` | Compile and archive C++ sources. |

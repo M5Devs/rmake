@@ -65,7 +65,7 @@
       "name": "variable.other.rmake"
     },
     "directives": {
-      "match": "\\b(project|add_rust_executable|add_rust_library|add_rust_cdylib|add_c_library|add_cpp_library|target_link_crates|target_compile_options|target_include_directories|target_link_system_libraries|set_target_linker|set_target_triple|fetch_crate)\\b(?=\\s*\\()",
+      "match": "\\b(project|add_rust_executable|add_rust_library|add_rust_test|add_rust_cdylib|add_c_library|add_cpp_library|target_link_crates|target_compile_options|target_include_directories|target_link_system_libraries|set_target_linker|set_target_triple|fetch_crate)\\b(?=\\s*\\()",
       "name": "support.function.builtin.rmake"
     },
     "modifiers": {

@@ -1,8 +1,10 @@
 use crate::error::Result;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use crate::parser;
 
@@ -14,20 +16,43 @@ const DEBUG_FLAGS: &str = "-C opt-level=0 -C debuginfo=2";
 /// Rustc flags for the release profile.
 const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0";
 
+static PREFLIGHT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
 /// The kind of a compilation target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
     Library,
     Executable,
+    Test,
+}
+
+/// A target's name, kind, sources, and crate type.
+type TargetSpec = (String, TargetKind, Vec<String>, String);
+
+/// Shared, read-only inputs for checking one target.
+struct PreflightContext<'a> {
+    targets: &'a [TargetSpec],
+    name_to_idx: &'a HashMap<&'a str, usize>,
+    link_deps: &'a HashMap<String, Vec<String>>,
+    rmakefile: &'a parser::RMakefile,
+    edition: &'a str,
+    profile_flags: &'a str,
+    linker: Option<&'a str>,
+    target: Option<&'a str>,
+    extern_libs: &'a [(String, PathBuf)],
+    extra_lib_dirs: &'a [PathBuf],
+    tmp_dir: &'a Path,
 }
 
 /// Run `rustc --emit=metadata` on every target to catch syntax and type
 /// errors instantly, before invoking ninja.
 ///
-/// Targets are compiled in dependency order (libraries before the executables
-/// that link them) so that `--extern` references resolve against freshly built
-/// crate metadata. Metadata is emitted into a short-lived temporary directory.
+/// Targets are grouped into dependency layers. Every target in a layer has no
+/// dependency on another target in the same layer, so the whole layer is
+/// checked concurrently. A layer only starts after the previous layer has
+/// succeeded, which keeps `--extern` metadata paths valid.
 ///
+/// `include_tests` controls whether `add_rust_test` targets participate.
 /// `linker` is an optional CLI-supplied linker name, applied alongside any
 /// per-target linker from `set_target_linker`.
 /// `extern_libs` are pre-built external crates (name, path) made available
@@ -39,6 +64,7 @@ pub fn preflight(
     target: Option<&str>,
     extern_libs: &[(String, std::path::PathBuf)],
     extra_lib_dirs: &[std::path::PathBuf],
+    include_tests: bool,
 ) -> Result<()> {
     let edition = rmakefile
         .project
@@ -47,11 +73,15 @@ pub fn preflight(
         .unwrap_or(DEFAULT_EDITION);
     let profile_flags = if release { RELEASE_FLAGS } else { DEBUG_FLAGS };
 
-    let tmp_dir = std::env::temp_dir().join(format!("rmake-preflight-{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rmake-preflight-{}-{}",
+        std::process::id(),
+        PREFLIGHT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir)?;
 
-    // Collect every target (libraries and executables).
-    let mut targets: Vec<(String, TargetKind, Vec<String>, String)> = Vec::new();
+    let mut targets: Vec<TargetSpec> = Vec::new();
     let mut name_to_idx: HashMap<&str, usize> = HashMap::new();
     for lib in &rmakefile.libraries {
         let idx = targets.len();
@@ -73,6 +103,18 @@ pub fn preflight(
             String::new(),
         ));
     }
+    if include_tests {
+        for test in &rmakefile.tests {
+            let idx = targets.len();
+            name_to_idx.insert(test.name.as_str(), idx);
+            targets.push((
+                test.name.clone(),
+                TargetKind::Test,
+                test.sources.clone(),
+                String::new(),
+            ));
+        }
+    }
 
     // Merge link dependencies per target.
     let mut link_deps: HashMap<String, Vec<String>> = HashMap::new();
@@ -87,97 +129,24 @@ pub fn preflight(
         deps.dedup();
     }
 
-    // Dependency graph: edge dep -> target (dep must be compiled first).
-    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut indegree: Vec<usize> = vec![0; targets.len()];
-    for link in &rmakefile.links {
-        let t_idx = *name_to_idx
-            .get(link.target.as_str())
-            .expect("validated by parser");
-        let mut seen = HashSet::new();
-        for dep in &link.dependencies {
-            // External crates (pre-built .rlib files) are not in name_to_idx;
-            // they don't need to be built first, so skip them here.
-            let Some(&d_idx) = name_to_idx.get(dep.as_str()) else {
-                continue;
-            };
-            if seen.insert(d_idx) {
-                dependents.entry(d_idx).or_default().push(t_idx);
-                indegree[t_idx] += 1;
-            }
-        }
-    }
-
-    // Topological sort (Kahn's algorithm).
-    let mut queue: VecDeque<usize> = (0..targets.len()).filter(|&i| indegree[i] == 0).collect();
-    let mut order = Vec::with_capacity(targets.len());
-    while let Some(idx) = queue.pop_front() {
-        order.push(idx);
-        if let Some(dependents_list) = dependents.get(&idx) {
-            for &dep_idx in dependents_list {
-                indegree[dep_idx] -= 1;
-                if indegree[dep_idx] == 0 {
-                    queue.push_back(dep_idx);
-                }
-            }
-        }
-    }
-    if order.len() != targets.len() {
-        bail!("circular dependency detected among targets");
-    }
+    let layers = plan_layers(targets.len(), &link_deps, &name_to_idx)?;
+    let context = PreflightContext {
+        targets: &targets,
+        name_to_idx: &name_to_idx,
+        link_deps: &link_deps,
+        rmakefile,
+        edition,
+        profile_flags,
+        linker,
+        target,
+        extern_libs,
+        extra_lib_dirs,
+        tmp_dir: &tmp_dir,
+    };
 
     let result = (|| -> Result<()> {
-        for &idx in &order {
-            let (name, kind, sources, crate_type) = &targets[idx];
-            let deps = link_deps.get(name).cloned().unwrap_or_default();
-            let mut extern_args: Vec<String> = Vec::new();
-            for dep in &deps {
-                // Resolve --extern for declared library targets (metadata path)
-                // or external crates (rlib path from extern_libs).
-                if let Some(&d_idx) = name_to_idx.get(dep.as_str()) {
-                    let dep_kind = targets[d_idx].1;
-                    extern_args.push(format!(
-                        "{}={}",
-                        dep,
-                        metadata_path(&tmp_dir, dep, dep_kind).display()
-                    ));
-                } else if extern_libs.iter().any(|(n, _)| n == dep) {
-                    extern_args.push(dep.clone());
-                }
-            }
-            // Add --extern flags for all external libs (even if not in deps,
-            // the target source may import them directly).
-            for (crate_name, _) in extern_libs {
-                if !extern_args.iter().any(|arg| arg == crate_name) {
-                    extern_args.push(crate_name.clone());
-                }
-            }
-            let compile_options = rmakefile
-                .compile_options
-                .iter()
-                .find(|options| options.target == name.as_str())
-                .map(|options| options.flags.as_slice())
-                .unwrap_or(&[]);
-            let target_linker = rmakefile
-                .target_linkers
-                .iter()
-                .find(|linker| linker.target == name.as_str())
-                .map(|linker| linker.linker.as_str())
-                .or(linker);
-            run_metadata_check(
-                edition,
-                profile_flags,
-                sources,
-                *kind,
-                name,
-                crate_type,
-                &extern_args,
-                compile_options,
-                target_linker,
-                target,
-                &tmp_dir,
-                extra_lib_dirs,
-            )?;
+        for layer in &layers {
+            check_layer(&context, layer)?;
         }
         Ok(())
     })();
@@ -186,15 +155,151 @@ pub fn preflight(
     result
 }
 
+/// Group targets into dependency layers. A target belongs to the layer after
+/// the deepest target it depends on; independent targets share a layer.
+fn plan_layers(
+    target_count: usize,
+    link_deps: &HashMap<String, Vec<String>>,
+    name_to_idx: &HashMap<&str, usize>,
+) -> Result<Vec<Vec<usize>>> {
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut indegree: Vec<usize> = vec![0; target_count];
+
+    for (target_name, deps) in link_deps {
+        let Some(&target_idx) = name_to_idx.get(target_name.as_str()) else {
+            continue;
+        };
+        let mut seen = HashSet::new();
+        for dep in deps {
+            // External crates (pre-built .rlib files) are not in name_to_idx;
+            // they don't need to be built first, so skip them here.
+            let Some(&dep_idx) = name_to_idx.get(dep.as_str()) else {
+                continue;
+            };
+            if seen.insert(dep_idx) {
+                dependents.entry(dep_idx).or_default().push(target_idx);
+                indegree[target_idx] += 1;
+            }
+        }
+    }
+
+    let mut current: Vec<usize> = (0..target_count)
+        .filter(|&idx| indegree[idx] == 0)
+        .collect();
+    let mut layers = Vec::new();
+    let mut visited = 0;
+    while !current.is_empty() {
+        current.sort_unstable();
+        let mut next = Vec::new();
+        for &idx in &current {
+            visited += 1;
+            if let Some(children) = dependents.get(&idx) {
+                for &child in children {
+                    indegree[child] -= 1;
+                    if indegree[child] == 0 {
+                        next.push(child);
+                    }
+                }
+            }
+        }
+        layers.push(current);
+        current = next;
+    }
+
+    if visited != target_count {
+        bail!("circular dependency detected among targets");
+    }
+    Ok(layers)
+}
+
+/// Check every target in one independent layer concurrently.
+fn check_layer(context: &PreflightContext<'_>, layer: &[usize]) -> Result<()> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for &idx in layer {
+            let sender = sender.clone();
+            scope.spawn(move || {
+                let _ = sender.send(check_target(context, idx));
+            });
+        }
+        drop(sender);
+        for _ in 0..layer.len() {
+            let result = receiver
+                .recv()
+                .map_err(|_| anyhow!("preflight worker channel closed unexpectedly"))?;
+            result?;
+        }
+        Ok(())
+    })
+}
+
+/// Build the rustc invocation for one target and run it.
+fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
+    let (name, kind, sources, crate_type) = &context.targets[idx];
+    let deps = context.link_deps.get(name).cloned().unwrap_or_default();
+    let mut extern_args: Vec<String> = Vec::new();
+    for dep in &deps {
+        // Resolve --extern for declared targets (metadata path) or external
+        // crates (rlib path from extern_libs).
+        if let Some(&dep_idx) = context.name_to_idx.get(dep.as_str()) {
+            let dep_kind = context.targets[dep_idx].1;
+            extern_args.push(format!(
+                "{}={}",
+                dep,
+                metadata_path(context.tmp_dir, dep, dep_kind).display()
+            ));
+        } else if context.extern_libs.iter().any(|(n, _)| n == dep) {
+            extern_args.push(dep.clone());
+        }
+    }
+    // Add --extern flags for all external libs (even if not in deps, the
+    // target source may import them directly).
+    for (crate_name, _) in context.extern_libs {
+        if !extern_args.iter().any(|arg| arg == crate_name) {
+            extern_args.push(crate_name.clone());
+        }
+    }
+    let compile_options = context
+        .rmakefile
+        .compile_options
+        .iter()
+        .find(|options| options.target == name.as_str())
+        .map(|options| options.flags.as_slice())
+        .unwrap_or(&[]);
+    let target_linker = context
+        .rmakefile
+        .target_linkers
+        .iter()
+        .find(|linker| linker.target == name.as_str())
+        .map(|linker| linker.linker.as_str())
+        .or(context.linker);
+
+    run_metadata_check(
+        context.edition,
+        context.profile_flags,
+        sources,
+        *kind,
+        name,
+        crate_type,
+        &extern_args,
+        compile_options,
+        target_linker,
+        context.target,
+        context.tmp_dir,
+        context.extra_lib_dirs,
+    )
+}
+
 /// Filesystem path where a target's metadata is emitted during preflight.
 fn metadata_path(out_dir: &Path, name: &str, kind: TargetKind) -> PathBuf {
     match kind {
-        TargetKind::Library => out_dir.join(format!("lib{}.rmeta", name)),
+        TargetKind::Library | TargetKind::Test => out_dir.join(format!("lib{}.rmeta", name)),
         TargetKind::Executable => out_dir.join(name),
     }
 }
 
 /// Compile a single target's sources to metadata only.
+#[allow(clippy::too_many_arguments)]
 fn run_metadata_check(
     edition: &str,
     profile_flags: &str,
@@ -222,6 +327,9 @@ fn run_metadata_check(
     }
     for flag in profile_flags.split_whitespace() {
         command.arg(flag);
+    }
+    if matches!(kind, TargetKind::Test) {
+        command.arg("--test");
     }
     command.arg("--emit=metadata").arg("--out-dir").arg(out_dir);
     command.arg("--crate-name").arg(crate_name);
@@ -269,14 +377,75 @@ fn run_metadata_check(
 mod tests {
     use super::*;
 
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rmake-preflight-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn makefile(
+        executables: Vec<parser::RustExecutable>,
+        libraries: Vec<parser::RustLibrary>,
+        tests: Vec<parser::RustTest>,
+        links: Vec<parser::LinkCrates>,
+    ) -> parser::RMakefile {
+        parser::RMakefile {
+            project: Some(parser::Project {
+                name: "t".into(),
+                edition: "2021".into(),
+            }),
+            executables,
+            libraries,
+            tests,
+            c_libraries: vec![],
+            cpp_libraries: vec![],
+            links,
+            compile_options: vec![],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
+        }
+    }
+
     #[test]
     fn default_edition_is_2021() {
         assert_eq!(DEFAULT_EDITION, "2021");
     }
+
+    #[test]
+    fn plan_layers_groups_independent_targets() {
+        let mut name_to_idx = HashMap::new();
+        name_to_idx.insert("a", 0);
+        name_to_idx.insert("b", 1);
+        name_to_idx.insert("app", 2);
+        name_to_idx.insert("tests", 3);
+        let mut link_deps = HashMap::new();
+        link_deps.insert("app".to_string(), vec!["a".to_string(), "b".to_string()]);
+        link_deps.insert("tests".to_string(), vec!["a".to_string()]);
+
+        let layers = plan_layers(4, &link_deps, &name_to_idx).unwrap();
+        assert_eq!(layers, vec![vec![0, 1], vec![2, 3]]);
+    }
+
+    #[test]
+    fn plan_layers_rejects_cycles() {
+        let mut name_to_idx = HashMap::new();
+        name_to_idx.insert("a", 0);
+        name_to_idx.insert("b", 1);
+        let mut link_deps = HashMap::new();
+        link_deps.insert("a".to_string(), vec!["b".to_string()]);
+        link_deps.insert("b".to_string(), vec!["a".to_string()]);
+        assert!(plan_layers(2, &link_deps, &name_to_idx).is_err());
+    }
+
     #[test]
     fn preflight_multi_target_succeeds() {
-        let tmp = std::env::temp_dir().join(format!("rmake-preflight-test-{}", std::process::id()));
-        fs::create_dir_all(&tmp).unwrap();
+        let tmp = test_dir("multi-target");
         let math = tmp.join("math.rs");
         let main = tmp.join("main.rs");
         fs::write(&math, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
@@ -286,33 +455,76 @@ mod tests {
         )
         .unwrap();
 
-        let makefile = crate::parser::RMakefile {
-            project: Some(crate::parser::Project {
-                name: "t".into(),
-                edition: "2021".into(),
-            }),
-            executables: vec![crate::parser::RustExecutable {
+        let makefile = makefile(
+            vec![parser::RustExecutable {
                 name: "calc".into(),
                 sources: vec![main.to_str().unwrap().to_string()],
             }],
-            libraries: vec![crate::parser::RustLibrary {
+            vec![parser::RustLibrary {
                 name: "math_lib".into(),
                 sources: vec![math.to_str().unwrap().to_string()],
                 crate_type: "rlib".to_string(),
             }],
-            links: vec![crate::parser::LinkCrates {
+            vec![],
+            vec![parser::LinkCrates {
                 target: "calc".into(),
                 dependencies: vec!["math_lib".into()],
             }],
-            compile_options: vec![],
-            target_linkers: vec![],
-            fetches: vec![],
-            c_libraries: vec![],
-            cpp_libraries: vec![],
-            include_dirs: vec![],
-            system_libs: vec![],
-        };
-        assert!(preflight(&makefile, false, None, None, &[], &[]).is_ok());
+        );
+        let result = preflight(&makefile, false, None, None, &[], &[], false);
+        assert!(result.is_ok(), "{result:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preflight_reports_compilation_error() {
+        let tmp = test_dir("error");
+        let good = tmp.join("good.rs");
+        let bad = tmp.join("bad.rs");
+        fs::write(&good, "pub fn good() -> u32 { 1 }\n").unwrap();
+        fs::write(&bad, "pub fn bad() -> u32 { \"not a number\" }\n").unwrap();
+
+        let makefile = makefile(
+            vec![],
+            vec![
+                parser::RustLibrary {
+                    name: "good".into(),
+                    sources: vec![good.to_str().unwrap().to_string()],
+                    crate_type: "rlib".to_string(),
+                },
+                parser::RustLibrary {
+                    name: "bad".into(),
+                    sources: vec![bad.to_str().unwrap().to_string()],
+                    crate_type: "rlib".to_string(),
+                },
+            ],
+            vec![],
+            vec![],
+        );
+        let error = preflight(&makefile, false, None, None, &[], &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("preflight check failed for"), "{error}");
+        assert!(error.contains("bad.rs"), "{error}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preflight_includes_test_targets_when_requested() {
+        let tmp = test_dir("tests");
+        let tests = tmp.join("sample.rs");
+        fs::write(&tests, "#[test]\nfn passes() { assert_eq!(2 + 2, 4); }\n").unwrap();
+        let makefile = makefile(
+            vec![],
+            vec![],
+            vec![parser::RustTest {
+                name: "sample_tests".into(),
+                sources: vec![tests.to_str().unwrap().to_string()],
+            }],
+            vec![],
+        );
+        assert!(preflight(&makefile, false, None, None, &[], &[], false).is_ok());
+        assert!(preflight(&makefile, false, None, None, &[], &[], true).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
