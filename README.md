@@ -1,1 +1,415 @@
-# rmake
+<div align="center">
+
+<h1>RMake</h1>
+
+<p><strong>CMake's clarity. Ninja's speed. Rust's safety.</strong></p>
+
+<p>A fast, CMake-inspired build system for Rust with a global artifact cache,<br/>
+instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath.</p>
+
+<p>
+  <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
+  <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
+  <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
+  <a href="#testing"><img alt="Tests passing" src="https://img.shields.io/badge/tests-passing-brightgreen.svg"/></a>
+  <a href="https://ninja-build.org/"><img alt="Ninja backend" src="https://img.shields.io/badge/backend-ninja-00ADD8.svg"/></a>
+</p>
+
+<p>
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#why-rmake">Why RMake?</a> ·
+  <a href="#feature-comparison">Comparison</a> ·
+  <a href="#case-study-flash-in-the-browser">Case study</a> ·
+  <a href="#cli-reference">CLI</a>
+</p>
+
+</div>
+
+---
+
+## Why RMake?
+
+Cargo is excellent. It is the reason Rust feels productive, and it is still the
+right tool for publishing crates. But Cargo was designed as a package manager
+first and a build system second, and that shows when a project grows beyond a
+single crate:
+
+- **One monolithic build graph.** Every project resolves and rebuilds its own
+  copy of the world. Two projects that both use `serde` do not share the compiled
+  `serde` artifact, even when the source, flags, and toolchain are identical.
+- **No multi-project artifact cache.** CI machines and monorepos pay the same
+  compilation cost over and over. Incremental builds help inside one target
+  directory, but not across projects.
+- **Failures arrive late.** A typo in a leaf crate can surface after a long
+  native build, a linker step, or a `build.rs` script has already run.
+- **`build.rs` is a trapdoor.** Native C/C++ integration is possible, but it
+  means writing a Rust program that shells out to a compiler, teaches Cargo about
+  include paths, and hopes the linker agrees.
+
+RMake takes a different route. It is a thin, explicit build orchestrator:
+
+1. **Parse** a small, readable `RMakefile`.
+2. **Pre-flight** every target with `rustc --emit=metadata` in dependency order,
+   so syntax and type errors fail in seconds.
+3. **Generate** a `build.ninja` DAG with exact inputs, outputs, and flags.
+4. **Execute** it with Ninja, the fastest widely used DAG executor.
+5. **Cache** compiled rlibs globally by content hash, so another project with the
+   same inputs gets the artifact for free.
+
+The result is a build that is easy to read, hard to get wrong, and fast in the
+places Cargo is slow.
+
+### Ninja does the scheduling
+
+RMake does not reimplement a scheduler. It emits a precise Ninja graph, and Ninja
+handles incremental rebuilds, parallelism, dependency ordering, and restat
+semantics. You get Ninja's maturity without writing Ninja by hand.
+
+### Pre-flight beats "failed after two hours"
+
+Before Ninja starts, RMake compiles metadata for every target in dependency
+order. Missing imports, type mismatches, bad macros, and malformed modules are
+reported immediately, with the same diagnostics you expect from `rustc`. Only
+after every target passes does the real build begin.
+
+### C and C++ are first-class
+
+No `build.rs`, no `cc` crate, no shell scripts hidden in a build dependency.
+Declare a C library, point at its headers, and link it:
+
+```rmake
+project(c_interop_demo EDITION 2021)
+
+add_c_library(c_math SOURCES c_src/math_utils.c)
+target_include_directories(c_math PRIVATE include)
+
+add_rust_executable(demo SOURCES src/main.rs)
+target_link_crates(demo PRIVATE c_math)
+target_link_system_libraries(demo PRIVATE m)
+```
+
+RMake compiles the C sources with `gcc`, archives them with `ar`, and passes the
+right `-L`, `-l`, and include flags to `rustc`.
+
+### One command from Cargo
+
+`rmake from-cargo` reads `Cargo.toml`, detects `src/main.rs` / `src/lib.rs`,
+translates crates.io dependencies into `fetch_crate(...)`, and writes a
+ready-to-run `RMakefile`. Path, git, workspace, and renamed dependencies are
+reported as comments so nothing silently disappears.
+
+---
+
+## Feature comparison
+
+| Feature | Cargo | RMake |
+|---|---|---|
+| Build Backend | Monolithic internal | Ninja (World's fastest DAG) |
+| Multi-project Global Artifact Cache | ❌ No (Recompiles per project) | ✅ Yes (`~/.rmake/cache/`) |
+| Pre-flight Syntax/Type Fast Fail | ❌ No | ✅ Yes (`rustc --emit=metadata`) |
+| Native C/C++ FFI without build.rs | ❌ Clunky `build.rs` + `cc` crate | ✅ Native (`add_c_library`, etc.) |
+| Cross-Platform Targets | Requires wrappers / Docker | ✅ Built-in (`--target wasm32...`) |
+| Instant Migration from Cargo | N/A | ✅ `rmake from-cargo` |
+
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[RMakefile] --> B[Parser]
+    B --> C[Pre-flight<br/>rustc --emit=metadata]
+    C --> D[Ninja generator]
+    D --> E[build.ninja]
+    E --> F[Ninja DAG]
+    F --> G[Executables / rlibs / wasm]
+    H[(~/.rmake/cache)] <--> F
+    I[Cargo.toml] -.->|rmake from-cargo| A
+```
+
+RMake is intentionally small. The parser understands a fixed set of directives,
+the generator emits deterministic Ninja, and the cache is content-addressed. There
+is no plugin system, no hidden build script, and no second resolver.
+
+---
+
+## Case study: Flash in the browser
+
+[Ruffle](https://github.com/ruffle-rs/ruffle) contains `swf`, a pure-Rust parser
+for the Flash SWF format. We wanted that engine in a browser as WebAssembly, with
+canvas graphics and Web Audio, without a JavaScript bundler or `wasm-bindgen`.
+
+The entire build is one `RMakefile`:
+
+```rmake
+project(swf_player EDITION 2021)
+
+# Ruffle's pure-Rust SWF engine, vendored from ruffle/swf.
+add_rust_library(swf SOURCES vendor/swf/src/lib.rs)
+target_link_crates(swf PRIVATE bitflags bitter encoding_rs num_traits num_derive log enum_map simple_asn1)
+
+# WebAssembly cdylib exposing a small C ABI to JavaScript.
+add_rust_cdylib(swf_player SOURCES src/lib.rs)
+target_link_crates(swf_player PRIVATE swf flate2)
+target_compile_options(swf_player PRIVATE -C panic=abort -C opt-level=s)
+```
+
+```bash
+rmake build --target wasm32-unknown-unknown
+# [1/2] RUSTC libswf.rlib
+# [2/2] RUSTC swf_player.wasm
+```
+
+The result is a ~550 KB stripped `swf_player.wasm` with a direct C ABI:
+`alloc`, `dealloc`, `parse_swf`, and getters for extracted bitmaps and audio
+payloads. The host page reads WASM memory directly, draws stage shapes and
+embedded PNG/JPEG bitmaps on a `<canvas>`, and feeds PCM/MP3 payloads into an
+`AudioContext`. Compressed `CWS` files are expanded with `flate2` inside the
+cdylib before Ruffle's parser sees them.
+
+No `build.rs`. No Node toolchain. No glue crate. Just `rustc` and Ninja, driven
+by a file you can read in one sitting.
+
+---
+
+## Quickstart
+
+### Prerequisites
+
+- A Rust toolchain (`rustc` and `cargo`; edition 2021 or newer).
+- [Ninja](https://ninja-build.org/) on `PATH`.
+- Optional: `gcc`, `g++`, and `ar` for C/C++ targets.
+- Optional: `curl` and `tar` for `fetch_crate` (both are standard on macOS,
+  Linux, and modern Windows).
+
+```bash
+# macOS
+brew install ninja
+
+# Debian / Ubuntu
+sudo apt install ninja-build
+
+# Windows (Chocolatey)
+choco install ninja
+```
+
+### Install
+
+```bash
+git clone https://github.com/M5Devs/rmake.git
+cd rmake
+cargo install --path .
+```
+
+Or build a release binary without installing:
+
+```bash
+cargo build --release
+export PATH="$PWD/target/release:$PATH"   # Windows: add target\release to PATH
+```
+
+### Hello, RMake
+
+`src/main.rs`:
+
+```rust
+fn main() {
+    println!("Hello, RMake!");
+}
+```
+
+`RMakefile`:
+
+```rmake
+project(hello EDITION 2021)
+add_rust_executable(hello SOURCES src/main.rs)
+```
+
+```bash
+rmake build
+./hello
+# Hello, RMake!
+```
+
+RMake writes `build.ninja` next to the `RMakefile` and runs Ninja. Add
+`build.ninja` and `.ninja_log` to `.gitignore`.
+
+### Release and check
+
+```bash
+rmake build --release      # -C opt-level=3 -C debuginfo=0
+rmake check                # parse + pre-flight only, no code generation
+rmake build --target wasm32-unknown-unknown
+```
+
+### Libraries and multiple targets
+
+```rmake
+project(calc_app EDITION 2021)
+
+add_rust_library(math_lib SOURCES src/math.rs)
+add_rust_executable(calc SOURCES src/main.rs)
+target_link_crates(calc PRIVATE math_lib)
+```
+
+### Fetch a crate
+
+```rmake
+project(fetch_demo EDITION 2021)
+
+fetch_crate(itoa VERSION 1)
+add_rust_executable(demo SOURCES src/main.rs)
+target_link_crates(demo PRIVATE itoa)
+```
+
+`VERSION` accepts an exact version (`1.0.9`) or a Cargo-style requirement (`1`,
+`1.0`, `^1.2`). Requirements are resolved against crates.io and cached, so
+`rmake from-cargo` output builds without manual pinning.
+
+### Migrate an existing Cargo project
+
+```bash
+cd my-crate
+rmake from-cargo
+rmake build
+```
+
+Useful flags:
+
+```bash
+rmake from-cargo --print                 # write to stdout, do not touch disk
+rmake from-cargo --output RMakefile.gen  # choose a different output path
+rmake from-cargo --force                 # overwrite an existing file
+```
+
+What gets migrated:
+
+- `[package] name`, `edition` (defaults to 2021), `src/main.rs`, `src/lib.rs`.
+- `[dependencies]` with string or table syntax.
+- Hyphenated names are mapped to Rust crate names for linking.
+- Packages with both a binary and a library get `<name>_lib` plus a link edge.
+
+What is reported instead of guessed:
+
+- `path`, `git`, and `workspace` dependencies.
+- Renamed dependencies (`package = "..."`).
+- Cargo features and `default-features = false` (noted next to the fetch line).
+
+### Clean the global cache
+
+```bash
+rmake clean-cache
+```
+
+The cache lives at `~/.rmake/cache` by default. Override it with
+`RMAKE_CACHE_DIR=/path/to/cache`. It stores downloaded `.crate` files, extracted
+sources, resolved version requirements, and content-addressed `.rlib` artifacts.
+
+---
+
+## CLI reference
+
+| Command | What it does |
+|---|---|
+| `rmake build` | Parse, pre-flight, generate `build.ninja`, and run Ninja. |
+| `rmake build --release` | Build with release flags. |
+| `rmake build --target <triple>` | Cross-compile, e.g. `wasm32-unknown-unknown`. |
+| `rmake build --linker <name>` | Use `mold`, `lld`, or another linker. |
+| `rmake build -f <file>` | Use a different makefile (default `RMakefile`). |
+| `rmake check` | Parse and pre-flight only; no Ninja invocation. |
+| `rmake from-cargo` | Convert `Cargo.toml` in the current directory to `RMakefile`. |
+| `rmake clean-cache` | Delete the global artifact cache. |
+
+### Directives
+
+| Directive | Purpose |
+|---|---|
+| `project(<name> EDITION <edition>)` | Set the project name and Rust edition. |
+| `add_rust_executable(<name> SOURCES <files...>)` | Build a Rust binary. |
+| `add_rust_library(<name> SOURCES <files...>)` | Build an `rlib`. |
+| `add_rust_cdylib(<name> SOURCES <files...>)` | Build a C ABI shared library (`.wasm` on wasm). |
+| `add_c_library(<name> SOURCES <files...>)` | Compile and archive C sources. |
+| `add_cpp_library(<name> SOURCES <files...>)` | Compile and archive C++ sources. |
+| `target_link_crates(<target> PRIVATE <deps...>)` | Link Rust libraries or fetched crates. |
+| `target_compile_options(<target> PRIVATE <flags...>)` | Add `rustc` flags for one target. |
+| `target_include_directories(<target> PRIVATE <dirs...>)` | Add C/C++ include directories. |
+| `target_link_system_libraries(<target> PRIVATE <libs...>)` | Link system libraries such as `m` or `pthread`. |
+| `set_target_linker(<target> <linker>)` | Select a linker for one target. |
+| `fetch_crate(<name> VERSION <version>)` | Download and compile a crates.io dependency. |
+
+Comments start with `#`. Strings may use single or double quotes. `${VAR}` is
+highlighted by the editor grammar and reserved for future variable expansion.
+
+---
+
+## Examples
+
+| Example | Shows |
+|---|---|
+| [`examples/hello`](examples/hello) | The smallest possible RMakefile. |
+| [`examples/multi_target`](examples/multi_target) | A library linked into a binary. |
+| [`examples/m3_features`](examples/m3_features) | Per-target compile options. |
+| [`examples/c_interop`](examples/c_interop) | C library, headers, and a system library. |
+| [`examples/fetch_demo`](examples/fetch_demo) | Fetching `itoa` from crates.io. |
+
+Run any of them with:
+
+```bash
+cd examples/hello
+rmake build
+```
+
+---
+
+## Editor support
+
+A TextMate grammar and a minimal VS Code extension manifest are included:
+
+- [`syntaxes/rmake.tmLanguage.json`](syntaxes/rmake.tmLanguage.json) — scope
+  `source.rmake`, covering directives, modifiers, comments, strings, numbers, and
+  `${variables}`.
+- [`package.json`](package.json) — VS Code language contribution for `RMakefile`,
+  `RMakeLists.txt`, and `*.rmake`.
+- [`language-configuration.json`](language-configuration.json) — comments,
+  brackets, and auto-closing pairs.
+
+The grammar is suitable for GitHub Linguist, VS Code, Sublime Text, and any other
+TextMate-compatible editor.
+
+---
+
+## Testing
+
+```bash
+cargo test
+```
+
+The suite covers the parser, pre-flight, generator, cache, fetcher, executor, and
+the Cargo converter. CI runs it on Linux, macOS, and Windows.
+
+---
+
+## Benchmarks
+
+See [`BENCHMARKS.md`](BENCHMARKS.md) for the methodology and numbers comparing
+Cargo and RMake on the included benchmark projects.
+
+---
+
+## Contributing
+
+Issues and pull requests are welcome. Before sending a change:
+
+```bash
+cargo fmt
+cargo test
+```
+
+Please keep the parser and generator deterministic. A build file should produce
+the same `build.ninja` on every machine for the same inputs.
+
+---
+
+## License
+
+RMake is released under the [GNU Lesser General Public License v3.0](LICENSE).

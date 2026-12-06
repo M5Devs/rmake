@@ -36,6 +36,7 @@ pub fn preflight(
     rmakefile: &parser::RMakefile,
     release: bool,
     linker: Option<&str>,
+    target: Option<&str>,
     extern_libs: &[(String, std::path::PathBuf)],
     extra_lib_dirs: &[std::path::PathBuf],
 ) -> Result<()> {
@@ -44,16 +45,9 @@ pub fn preflight(
         .as_ref()
         .map(|project| project.edition.as_str())
         .unwrap_or(DEFAULT_EDITION);
-    let profile_flags = if release {
-        RELEASE_FLAGS
-    } else {
-        DEBUG_FLAGS
-    };
+    let profile_flags = if release { RELEASE_FLAGS } else { DEBUG_FLAGS };
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "rmake-preflight-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("rmake-preflight-{}", std::process::id()));
     fs::create_dir_all(&tmp_dir)?;
 
     // Collect every target (libraries and executables).
@@ -72,7 +66,12 @@ pub fn preflight(
     for exe in &rmakefile.executables {
         let idx = targets.len();
         name_to_idx.insert(exe.name.as_str(), idx);
-        targets.push((exe.name.clone(), TargetKind::Executable, exe.sources.clone(), String::new()));
+        targets.push((
+            exe.name.clone(),
+            TargetKind::Executable,
+            exe.sources.clone(),
+            String::new(),
+        ));
     }
 
     // Merge link dependencies per target.
@@ -92,7 +91,9 @@ pub fn preflight(
     let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut indegree: Vec<usize> = vec![0; targets.len()];
     for link in &rmakefile.links {
-        let t_idx = *name_to_idx.get(link.target.as_str()).expect("validated by parser");
+        let t_idx = *name_to_idx
+            .get(link.target.as_str())
+            .expect("validated by parser");
         let mut seen = HashSet::new();
         for dep in &link.dependencies {
             // External crates (pre-built .rlib files) are not in name_to_idx;
@@ -108,9 +109,7 @@ pub fn preflight(
     }
 
     // Topological sort (Kahn's algorithm).
-    let mut queue: VecDeque<usize> = (0..targets.len())
-        .filter(|&i| indegree[i] == 0)
-        .collect();
+    let mut queue: VecDeque<usize> = (0..targets.len()).filter(|&i| indegree[i] == 0).collect();
     let mut order = Vec::with_capacity(targets.len());
     while let Some(idx) = queue.pop_front() {
         order.push(idx);
@@ -130,10 +129,7 @@ pub fn preflight(
     let result = (|| -> Result<()> {
         for &idx in &order {
             let (name, kind, sources, crate_type) = &targets[idx];
-            let deps = link_deps
-                .get(name)
-                .cloned()
-                .unwrap_or_default();
+            let deps = link_deps.get(name).cloned().unwrap_or_default();
             let mut extern_args: Vec<String> = Vec::new();
             for dep in &deps {
                 // Resolve --extern for declared library targets (metadata path)
@@ -178,6 +174,7 @@ pub fn preflight(
                 &extern_args,
                 compile_options,
                 target_linker,
+                target,
                 &tmp_dir,
                 extra_lib_dirs,
             )?;
@@ -208,6 +205,7 @@ fn run_metadata_check(
     extern_args: &[String],
     compile_options: &[String],
     linker: Option<&str>,
+    target: Option<&str>,
     out_dir: &Path,
     extra_lib_dirs: &[PathBuf],
 ) -> Result<()> {
@@ -219,6 +217,9 @@ fn run_metadata_check(
 
     let mut command = Command::new("rustc");
     command.arg("--edition").arg(edition);
+    if let Some(triple) = target {
+        command.arg("--target").arg(triple);
+    }
     for flag in profile_flags.split_whitespace() {
         command.arg(flag);
     }
@@ -274,18 +275,11 @@ mod tests {
     }
     #[test]
     fn preflight_multi_target_succeeds() {
-        let tmp = std::env::temp_dir().join(format!(
-            "rmake-preflight-test-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("rmake-preflight-test-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         let math = tmp.join("math.rs");
         let main = tmp.join("main.rs");
-        fs::write(
-            &math,
-            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
-        )
-        .unwrap();
+        fs::write(&math, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
         fs::write(
             &main,
             "use math_lib::add;\nfn main() { println!(\"{}\", add(2, 3)); }\n",
@@ -318,8 +312,7 @@ mod tests {
             include_dirs: vec![],
             system_libs: vec![],
         };
-        assert!(preflight(&makefile, false, None, &[], &[]).is_ok());
+        assert!(preflight(&makefile, false, None, None, &[], &[]).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
-
 }

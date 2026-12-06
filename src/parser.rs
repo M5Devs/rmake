@@ -124,6 +124,7 @@ pub struct RMakefile {
 /// - `project(<name> EDITION <edition>)`
 /// - `add_rust_executable(<target_name> SOURCES <files...>)`
 /// - `add_rust_library(<target_name> SOURCES <files...>)`
+/// - `add_rust_cdylib(<target_name> SOURCES <files...>)`
 /// - `add_c_library(<target_name> SOURCES <files...>)`
 /// - `add_cpp_library(<target_name> SOURCES <files...>)`
 /// - `target_link_crates(<target> PRIVATE <dep1> <dep2> ...)`
@@ -152,16 +153,27 @@ pub fn parse(content: &str) -> Result<RMakefile> {
                 makefile.project = Some(parse_project(args, lineno + 1)?);
             }
             "add_rust_executable" => {
-                makefile.executables.push(parse_executable(args, lineno + 1)?);
+                makefile
+                    .executables
+                    .push(parse_executable(args, lineno + 1)?);
             }
             "add_rust_library" => {
                 makefile.libraries.push(parse_library(args, lineno + 1)?);
             }
+            "add_rust_cdylib" => {
+                let mut library = parse_library(args, lineno + 1)?;
+                library.crate_type = "cdylib".to_string();
+                makefile.libraries.push(library);
+            }
             "add_c_library" => {
-                makefile.c_libraries.push(parse_c_library(args, lineno + 1)?);
+                makefile
+                    .c_libraries
+                    .push(parse_c_library(args, lineno + 1)?);
             }
             "add_cpp_library" => {
-                makefile.cpp_libraries.push(parse_cpp_library(args, lineno + 1)?);
+                makefile
+                    .cpp_libraries
+                    .push(parse_cpp_library(args, lineno + 1)?);
             }
             "target_link_crates" => {
                 makefile.links.push(parse_link_crates(args, lineno + 1)?);
@@ -223,9 +235,7 @@ fn split_directive(line: &str, lineno: usize) -> Result<(&str, &str)> {
 fn parse_project(args: &str, lineno: usize) -> Result<Project> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() != 3 || tokens[1] != "EDITION" {
-        bail!(
-            "expected 'project(<name> EDITION <edition>)' at line {lineno}"
-        );
+        bail!("expected 'project(<name> EDITION <edition>)' at line {lineno}");
     }
     Ok(Project {
         name: tokens[0].to_string(),
@@ -239,7 +249,9 @@ fn parse_executable(args: &str, lineno: usize) -> Result<RustExecutable> {
     let sources_idx = tokens
         .iter()
         .position(|token| *token == "SOURCES")
-        .ok_or_else(|| anyhow::anyhow!("expected SOURCES in add_rust_executable at line {lineno}"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("expected SOURCES in add_rust_executable at line {lineno}")
+        })?;
     if sources_idx != 1 {
         bail!("expected '<name> SOURCES <files...>' at line {lineno}");
     }
@@ -248,7 +260,10 @@ fn parse_executable(args: &str, lineno: usize) -> Result<RustExecutable> {
         .map(|token| token.to_string())
         .collect();
     if sources.is_empty() {
-        bail!("no sources listed for target '{}' at line {lineno}", tokens[0]);
+        bail!(
+            "no sources listed for target '{}' at line {lineno}",
+            tokens[0]
+        );
     }
     Ok(RustExecutable {
         name: tokens[0].to_string(),
@@ -271,7 +286,10 @@ fn parse_library(args: &str, lineno: usize) -> Result<RustLibrary> {
         .map(|token| token.to_string())
         .collect();
     if sources.is_empty() {
-        bail!("no sources listed for library '{}' at line {lineno}", tokens[0]);
+        bail!(
+            "no sources listed for library '{}' at line {lineno}",
+            tokens[0]
+        );
     }
     Ok(RustLibrary {
         name: tokens[0].to_string(),
@@ -284,16 +302,14 @@ fn parse_library(args: &str, lineno: usize) -> Result<RustLibrary> {
 fn parse_link_crates(args: &str, lineno: usize) -> Result<LinkCrates> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() < 3 || tokens[1] != "PRIVATE" {
-        bail!(
-            "expected '<target> PRIVATE <dep1> <dep2> ...' at line {lineno}"
-        );
+        bail!("expected '<target> PRIVATE <dep1> <dep2> ...' at line {lineno}");
     }
-    let dependencies: Vec<String> = tokens[2..]
-        .iter()
-        .map(|token| token.to_string())
-        .collect();
+    let dependencies: Vec<String> = tokens[2..].iter().map(|token| token.to_string()).collect();
     if dependencies.is_empty() {
-        bail!("no dependencies listed for target '{}' at line {lineno}", tokens[0]);
+        bail!(
+            "no dependencies listed for target '{}' at line {lineno}",
+            tokens[0]
+        );
     }
     Ok(LinkCrates {
         target: tokens[0].to_string(),
@@ -305,14 +321,9 @@ fn parse_link_crates(args: &str, lineno: usize) -> Result<LinkCrates> {
 fn parse_compile_options(args: &str, lineno: usize) -> Result<CompileOptions> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() < 3 || tokens[1] != "PRIVATE" {
-        bail!(
-            "expected '<target> PRIVATE <flags...>' at line {lineno}"
-        );
+        bail!("expected '<target> PRIVATE <flags...>' at line {lineno}");
     }
-    let flags: Vec<String> = tokens[2..]
-        .iter()
-        .map(|token| token.to_string())
-        .collect();
+    let flags: Vec<String> = tokens[2..].iter().map(|token| token.to_string()).collect();
     if flags.is_empty() {
         bail!(
             "no compile flags listed for target '{}' at line {lineno}",
@@ -329,9 +340,7 @@ fn parse_compile_options(args: &str, lineno: usize) -> Result<CompileOptions> {
 fn parse_target_linker(args: &str, lineno: usize) -> Result<TargetLinker> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() != 2 {
-        bail!(
-            "expected '<target> <linker_name>' at line {lineno}"
-        );
+        bail!("expected '<target> <linker_name>' at line {lineno}");
     }
     Ok(TargetLinker {
         target: tokens[0].to_string(),
@@ -343,14 +352,29 @@ fn parse_target_linker(args: &str, lineno: usize) -> Result<TargetLinker> {
 fn parse_fetch_crate(args: &str, lineno: usize) -> Result<FetchCrate> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() != 3 || tokens[1] != "VERSION" {
-        bail!(
-            "expected '<name> VERSION <version>' at line {lineno}"
-        );
+        bail!("expected '<name> VERSION <version>' at line {lineno}");
+    }
+    let version = unquote(tokens[2]);
+    if version.is_empty() {
+        bail!("empty version for crate '{}' at line {lineno}", tokens[0]);
     }
     Ok(FetchCrate {
-        name: tokens[0].to_string(),
-        version: tokens[2].to_string(),
+        name: unquote(tokens[0]).to_string(),
+        version: version.to_string(),
     })
+}
+
+/// Strip one pair of matching single or double quotes from a token.
+fn unquote(token: &str) -> &str {
+    let bytes = token.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return &token[1..token.len() - 1];
+        }
+    }
+    token
 }
 
 /// Parse the arguments of an `add_c_library(...)` directive.
@@ -368,7 +392,10 @@ fn parse_c_library(args: &str, lineno: usize) -> Result<CLibrary> {
         .map(|token| token.to_string())
         .collect();
     if sources.is_empty() {
-        bail!("no sources listed for C library '{}' at line {lineno}", tokens[0]);
+        bail!(
+            "no sources listed for C library '{}' at line {lineno}",
+            tokens[0]
+        );
     }
     Ok(CLibrary {
         name: tokens[0].to_string(),
@@ -391,7 +418,10 @@ fn parse_cpp_library(args: &str, lineno: usize) -> Result<CppLibrary> {
         .map(|token| token.to_string())
         .collect();
     if sources.is_empty() {
-        bail!("no sources listed for C++ library '{}' at line {lineno}", tokens[0]);
+        bail!(
+            "no sources listed for C++ library '{}' at line {lineno}",
+            tokens[0]
+        );
     }
     Ok(CppLibrary {
         name: tokens[0].to_string(),
@@ -403,14 +433,9 @@ fn parse_cpp_library(args: &str, lineno: usize) -> Result<CppLibrary> {
 fn parse_include_directories(args: &str, lineno: usize) -> Result<IncludeDirectories> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() < 3 || tokens[1] != "PRIVATE" {
-        bail!(
-            "expected '<target> PRIVATE <dirs...>' at line {lineno}"
-        );
+        bail!("expected '<target> PRIVATE <dirs...>' at line {lineno}");
     }
-    let dirs: Vec<String> = tokens[2..]
-        .iter()
-        .map(|token| token.to_string())
-        .collect();
+    let dirs: Vec<String> = tokens[2..].iter().map(|token| token.to_string()).collect();
     if dirs.is_empty() {
         bail!(
             "no include directories listed for target '{}' at line {lineno}",
@@ -427,14 +452,9 @@ fn parse_include_directories(args: &str, lineno: usize) -> Result<IncludeDirecto
 fn parse_system_libraries(args: &str, lineno: usize) -> Result<SystemLibraries> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() < 3 || tokens[1] != "PRIVATE" {
-        bail!(
-            "expected '<target> PRIVATE <libs...>' at line {lineno}"
-        );
+        bail!("expected '<target> PRIVATE <libs...>' at line {lineno}");
     }
-    let libs: Vec<String> = tokens[2..]
-        .iter()
-        .map(|token| token.to_string())
-        .collect();
+    let libs: Vec<String> = tokens[2..].iter().map(|token| token.to_string()).collect();
     if libs.is_empty() {
         bail!(
             "no system libraries listed for target '{}' at line {lineno}",
@@ -542,7 +562,8 @@ add_rust_executable(hello SOURCES src/main.rs) # inline comment
 
     #[test]
     fn parse_multiple_sources() {
-        let content = "project(hello EDITION 2021)\nadd_rust_executable(hello SOURCES a.rs b.rs c.rs)\n";
+        let content =
+            "project(hello EDITION 2021)\nadd_rust_executable(hello SOURCES a.rs b.rs c.rs)\n";
         let makefile = parse(content).unwrap();
         assert_eq!(
             makefile.executables[0].sources,
@@ -562,7 +583,8 @@ add_rust_executable(hello SOURCES src/main.rs) # inline comment
 
     #[test]
     fn parse_library() {
-        let content = "project(calc EDITION 2021)\nadd_rust_library(math_lib SOURCES src/math.rs)\n";
+        let content =
+            "project(calc EDITION 2021)\nadd_rust_library(math_lib SOURCES src/math.rs)\n";
         let makefile = parse(content).unwrap();
         assert_eq!(makefile.libraries.len(), 1);
         assert_eq!(makefile.libraries[0].name, "math_lib");
@@ -573,10 +595,7 @@ add_rust_executable(hello SOURCES src/main.rs) # inline comment
     fn parse_library_multiple_sources() {
         let content = "add_rust_library(lib_a SOURCES a.rs b.rs c.rs)\n";
         let makefile = parse(content).unwrap();
-        assert_eq!(
-            makefile.libraries[0].sources,
-            vec!["a.rs", "b.rs", "c.rs"]
-        );
+        assert_eq!(makefile.libraries[0].sources, vec!["a.rs", "b.rs", "c.rs"]);
     }
 
     #[test]
@@ -665,7 +684,10 @@ target_compile_options(my_utils PRIVATE -A dead_code)
         let makefile = parse(content).unwrap();
         assert_eq!(makefile.compile_options.len(), 1);
         assert_eq!(makefile.compile_options[0].target, "my_utils");
-        assert_eq!(makefile.compile_options[0].flags, vec!["-A".to_string(), "dead_code".to_string()]);
+        assert_eq!(
+            makefile.compile_options[0].flags,
+            vec!["-A".to_string(), "dead_code".to_string()]
+        );
     }
 
     #[test]
@@ -698,7 +720,10 @@ target_compile_options(app PRIVATE -C opt-level=3)
 ";
         let makefile = parse(content).unwrap();
         assert_eq!(makefile.compile_options[0].target, "app");
-        assert_eq!(makefile.compile_options[0].flags, vec!["-C".to_string(), "opt-level=3".to_string()]);
+        assert_eq!(
+            makefile.compile_options[0].flags,
+            vec!["-C".to_string(), "opt-level=3".to_string()]
+        );
     }
 
     #[test]
@@ -761,6 +786,20 @@ set_target_linker(app lld)
     }
 
     #[test]
+    fn parse_fetch_crate_quoted_version() {
+        let content = "fetch_crate(itoa VERSION \"1.0.9\")\n";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.fetches[0].version, "1.0.9");
+    }
+
+    #[test]
+    fn parse_fetch_crate_single_quoted_version() {
+        let content = "fetch_crate(itoa VERSION '1.0.9')\n";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.fetches[0].version, "1.0.9");
+    }
+
+    #[test]
     fn parse_fetch_crate_missing_version_fails() {
         assert!(parse("fetch_crate(itoa 1.0.9)\n").is_err());
     }
@@ -811,10 +850,7 @@ target_link_crates(app PRIVATE nonexistent)
     fn parse_c_library_multiple_sources() {
         let content = "add_c_library(c_math SOURCES a.c b.c c.c)\n";
         let makefile = parse(content).unwrap();
-        assert_eq!(
-            makefile.c_libraries[0].sources,
-            vec!["a.c", "b.c", "c.c"]
-        );
+        assert_eq!(makefile.c_libraries[0].sources, vec!["a.c", "b.c", "c.c"]);
     }
 
     #[test]
@@ -828,7 +864,10 @@ target_link_crates(app PRIVATE nonexistent)
         let makefile = parse(content).unwrap();
         assert_eq!(makefile.cpp_libraries.len(), 1);
         assert_eq!(makefile.cpp_libraries[0].name, "cpp_math");
-        assert_eq!(makefile.cpp_libraries[0].sources, vec!["cpp_src/math_utils.cpp"]);
+        assert_eq!(
+            makefile.cpp_libraries[0].sources,
+            vec!["cpp_src/math_utils.cpp"]
+        );
     }
 
     #[test]

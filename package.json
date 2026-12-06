@@ -1,0 +1,47 @@
+{
+  "name": "rmake-language",
+  "displayName": "RMake",
+  "description": "Syntax highlighting and language support for RMake build files.",
+  "version": "0.1.0",
+  "publisher": "M5Devs",
+  "license": "LGPL-3.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.70.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "rmake",
+    "ninja",
+    "rust",
+    "build-system"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "rmake",
+        "aliases": [
+          "RMake",
+          "rmake"
+        ],
+        "filenames": [
+          "RMakefile",
+          "RMakeLists.txt"
+        ],
+        "extensions": [
+          ".rmake"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "rmake",
+        "scopeName": "source.rmake",
+        "path": "./syntaxes/rmake.tmLanguage.json"
+      }
+    ]
+  }
+}

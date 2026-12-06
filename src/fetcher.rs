@@ -1,8 +1,12 @@
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
+use semver::{Version, VersionReq};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Information about a fetched crate, ready to be compiled as a library.
+#[derive(Debug)]
 pub struct FetchedCrate {
     pub name: String,
     /// Rust-compatible crate name (hyphens replaced with underscores).
@@ -44,6 +48,11 @@ impl Fetcher {
         fs::create_dir_all(&crates_dir)?;
         fs::create_dir_all(&src_dir)?;
 
+        // Accept Cargo-style requirements ("1", "1.0", "^1.2") as well as
+        // exact versions. Non-exact requirements are resolved to the highest
+        // matching non-yanked release on crates.io and cached.
+        let version = self.resolve_version(name, version)?;
+
         let tarball = crates_dir.join(format!("{name}-{version}.crate"));
         let extract_dir = src_dir.join(format!("{name}-{version}"));
 
@@ -64,7 +73,12 @@ impl Fetcher {
         if !extract_dir.exists() {
             fs::create_dir_all(&extract_dir)?;
             let status = std::process::Command::new("tar")
-                .args(["-xzf", &tarball.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
+                .args([
+                    "-xzf",
+                    &tarball.to_string_lossy(),
+                    "-C",
+                    &extract_dir.to_string_lossy(),
+                ])
                 .status()
                 .map_err(|e| anyhow::anyhow!("failed to start tar: {e}"))?;
             if !status.success() {
@@ -74,9 +88,8 @@ impl Fetcher {
         }
 
         // Find the library entry point (src/lib.rs).
-        let lib_path = find_lib_rs(&extract_dir).ok_or_else(|| {
-            anyhow::anyhow!("{name} {version} does not contain src/lib.rs")
-        })?;
+        let lib_path = find_lib_rs(&extract_dir)
+            .ok_or_else(|| anyhow::anyhow!("{name} {version} does not contain src/lib.rs"))?;
 
         // Read Cargo.toml to detect proc-macro and edition.
         let cargo_toml = extract_dir.join("Cargo.toml");
@@ -87,12 +100,93 @@ impl Fetcher {
         Ok(FetchedCrate {
             name: name.to_string(),
             crate_name: name.replace('-', "_"),
-            version: version.to_string(),
+            version,
             lib_path,
             is_proc_macro,
             edition,
         })
     }
+
+    /// Resolve a Cargo-style version requirement to the highest matching
+    /// non-yanked release published on crates.io.
+    ///
+    /// Exact versions are returned unchanged without touching the network.
+    /// Resolved requirements are cached under `cache/resolved/`.
+    fn resolve_version(&self, name: &str, requirement: &str) -> Result<String> {
+        let requirement = requirement.trim();
+        if let Ok(exact) = Version::parse(requirement) {
+            return Ok(exact.to_string());
+        }
+        let req = VersionReq::parse(requirement)
+            .with_context(|| format!("invalid version requirement `{requirement}` for {name}"))?;
+
+        let cache_path = self.resolution_cache_path(name, requirement);
+        if let Ok(cached) = fs::read_to_string(&cache_path) {
+            let cached = cached.trim();
+            if !cached.is_empty() {
+                return Ok(cached.to_string());
+            }
+        }
+
+        let url = format!("https://crates.io/api/v1/crates/{name}");
+        let output = std::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "-H",
+                "User-Agent: rmake/0.1.0 (https://github.com/M5Devs/rmake)",
+                &url,
+            ])
+            .output()
+            .map_err(|error| anyhow::anyhow!("failed to start curl: {error}"))?;
+        if !output.status.success() {
+            bail!("failed to query crates.io for {name}");
+        }
+        let response: Value = serde_json::from_slice(&output.stdout)
+            .with_context(|| format!("failed to parse crates.io response for {name}"))?;
+        let entries = response
+            .get("versions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("crates.io response for {name} has no versions"))?;
+
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let yanked = entry.get("yanked").and_then(Value::as_bool) == Some(true);
+            if let Some(number) = entry.get("num").and_then(Value::as_str) {
+                if let Ok(version) = Version::parse(number) {
+                    candidates.push((version, yanked));
+                }
+            }
+        }
+        let resolved = highest_matching(&req, &candidates).ok_or_else(|| {
+            anyhow::anyhow!("no published version of {name} matches `{requirement}`")
+        })?;
+        let resolved = resolved.to_string();
+        if let Some(parent) = cache_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&cache_path, &resolved)?;
+        Ok(resolved)
+    }
+
+    fn resolution_cache_path(&self, name: &str, requirement: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(requirement.as_bytes());
+        let digest = format!("{:x}", hasher.finalize());
+        self.cache_dir
+            .join("resolved")
+            .join(format!("{name}-{}.txt", &digest[..16]))
+    }
+}
+
+/// Pick the highest non-yanked version that satisfies `req`.
+fn highest_matching(req: &VersionReq, candidates: &[(Version, bool)]) -> Option<Version> {
+    candidates
+        .iter()
+        .filter(|(_, yanked)| !*yanked)
+        .map(|(version, _)| version)
+        .filter(|version| req.matches(version))
+        .max()
+        .cloned()
 }
 
 /// Default cache location: `~/.rmake/cache`.
@@ -129,8 +223,7 @@ fn find_lib_rs(extract_dir: &Path) -> Option<PathBuf> {
 fn detect_proc_macro(content: &str) -> bool {
     content.lines().any(|line| {
         let trimmed = line.trim();
-        trimmed == "proc-macro = true"
-            || trimmed.starts_with("proc-macro = true ")
+        trimmed == "proc-macro = true" || trimmed.starts_with("proc-macro = true ")
     })
 }
 
@@ -172,15 +265,34 @@ mod tests {
             detect_edition("edition = \"2021\"\n"),
             Some("2021".to_string())
         );
-        assert_eq!(
-            detect_edition("edition = 2021\n"),
-            Some("2021".to_string())
-        );
+        assert_eq!(detect_edition("edition = 2021\n"), Some("2021".to_string()));
     }
 
     #[test]
     fn detect_edition_defaults_none() {
         assert_eq!(detect_edition(""), None);
         assert_eq!(detect_edition("[package]\nname = \"foo\"\n"), None);
+    }
+
+    #[test]
+    fn highest_matching_skips_yanked_versions() {
+        let req = VersionReq::parse("1").unwrap();
+        let versions = vec![
+            (Version::parse("1.0.0").unwrap(), false),
+            (Version::parse("1.2.0").unwrap(), false),
+            (Version::parse("1.10.0").unwrap(), true),
+            (Version::parse("2.0.0").unwrap(), false),
+        ];
+        assert_eq!(
+            highest_matching(&req, &versions).unwrap().to_string(),
+            "1.2.0"
+        );
+    }
+
+    #[test]
+    fn highest_matching_returns_none_without_a_match() {
+        let req = VersionReq::parse("3").unwrap();
+        let versions = vec![(Version::parse("1.0.0").unwrap(), false)];
+        assert!(highest_matching(&req, &versions).is_none());
     }
 }

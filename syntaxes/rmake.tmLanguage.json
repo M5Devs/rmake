@@ -1,0 +1,78 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "RMake",
+  "scopeName": "source.rmake",
+  "fileTypes": [
+    "RMakefile",
+    "RMakeLists.txt",
+    "rmake"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#variables"
+    },
+    {
+      "include": "#directives"
+    },
+    {
+      "include": "#modifiers"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "match": "#.*$",
+      "name": "comment.line.number-sign.rmake"
+    },
+    "strings": {
+      "patterns": [
+        {
+          "begin": "\"",
+          "end": "\"",
+          "name": "string.quoted.double.rmake",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.rmake"
+            }
+          ]
+        },
+        {
+          "begin": "'",
+          "end": "'",
+          "name": "string.quoted.single.rmake",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.rmake"
+            }
+          ]
+        }
+      ]
+    },
+    "variables": {
+      "match": "\\$\\{[^}]*\\}",
+      "name": "variable.other.rmake"
+    },
+    "directives": {
+      "match": "\\b(project|add_rust_executable|add_rust_library|add_rust_cdylib|add_c_library|add_cpp_library|target_link_crates|target_compile_options|target_include_directories|target_link_system_libraries|set_target_linker|set_target_triple|fetch_crate)\\b(?=\\s*\\()",
+      "name": "support.function.builtin.rmake"
+    },
+    "modifiers": {
+      "match": "\\b(SOURCES|PRIVATE|VERSION|EDITION|FEATURES|CRATE_TYPE)\\b",
+      "name": "keyword.control.rmake"
+    },
+    "numbers": {
+      "match": "\\b\\d+(?:\\.\\d+)*\\b",
+      "name": "constant.numeric.rmake"
+    }
+  }
+}

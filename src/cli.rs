@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::cache;
+use crate::converter;
 use crate::executor;
 use crate::fetcher;
 use crate::generator;
@@ -34,6 +35,9 @@ pub enum Commands {
         /// Use the given linker for executables (e.g. mold or lld).
         #[arg(long = "linker")]
         linker: Option<String>,
+        /// Compile for the given target triple (e.g. wasm32-unknown-unknown).
+        #[arg(long = "target")]
+        target: Option<String>,
     },
     /// Parse the RMakefile and run preflight checks without invoking ninja.
     Check {
@@ -45,9 +49,24 @@ pub enum Commands {
         /// Use the given linker for executables (e.g. mold or lld).
         #[arg(long = "linker")]
         linker: Option<String>,
+        /// Check for the given target triple (e.g. wasm32-unknown-unknown).
+        #[arg(long = "target")]
+        target: Option<String>,
     },
     /// Wipe the global library artifact cache (~/.rmake/cache by default).
     CleanCache,
+    /// Convert a Cargo.toml project in the current directory into an RMakefile.
+    FromCargo {
+        /// Path of the RMakefile to write.
+        #[arg(short = 'o', long = "output", default_value = DEFAULT_MAKEFILE)]
+        output: String,
+        /// Overwrite an existing output file.
+        #[arg(long = "force")]
+        force: bool,
+        /// Print the generated RMakefile to stdout instead of writing it.
+        #[arg(long = "print")]
+        print: bool,
+    },
 }
 
 pub fn run() -> Result<()> {
@@ -56,18 +75,26 @@ pub fn run() -> Result<()> {
         file: DEFAULT_MAKEFILE.to_string(),
         release: false,
         linker: None,
+        target: None,
     }) {
         Commands::Build {
             file,
             release,
             linker,
-        } => run_build(&file, release, linker.as_deref()),
+            target,
+        } => run_build(&file, release, linker.as_deref(), target.as_deref()),
         Commands::Check {
             file,
             release,
             linker,
-        } => run_check(&file, release, linker.as_deref()),
+            target,
+        } => run_check(&file, release, linker.as_deref(), target.as_deref()),
         Commands::CleanCache => run_clean_cache(),
+        Commands::FromCargo {
+            output,
+            force,
+            print,
+        } => run_from_cargo(&output, force, print),
     }
 }
 
@@ -110,7 +137,27 @@ fn discover_extern_libs() -> Vec<(String, PathBuf)> {
     libs
 }
 
-fn run_build(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
+/// Add a fetched crate to the library targets and report what was resolved.
+fn register_fetched_crate(
+    libraries: &mut Vec<parser::RustLibrary>,
+    fetched: fetcher::FetchedCrate,
+) {
+    eprintln!(
+        "rmake: fetched {} {} (crate {}, edition {})",
+        fetched.name, fetched.version, fetched.crate_name, fetched.edition
+    );
+    libraries.push(parser::RustLibrary {
+        name: fetched.crate_name,
+        sources: vec![fetched.lib_path.to_string_lossy().to_string()],
+        crate_type: if fetched.is_proc_macro {
+            "proc-macro".to_string()
+        } else {
+            "rlib".to_string()
+        },
+    });
+}
+
+fn run_build(file: &str, release: bool, linker: Option<&str>, target: Option<&str>) -> Result<()> {
     let content = std::fs::read_to_string(file)?;
     let mut rmakefile = parser::parse(&content)?;
 
@@ -119,27 +166,22 @@ fn run_build(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
     let fetcher = fetcher::Fetcher::new()?;
     for fetch in &rmakefile.fetches {
         let fetched = fetcher.fetch(&fetch.name, &fetch.version)?;
-        rmakefile.libraries.push(parser::RustLibrary {
-            name: fetched.crate_name.clone(),
-            sources: vec![fetched.lib_path.to_string_lossy().to_string()],
-            crate_type: if fetched.is_proc_macro {
-                "proc-macro".to_string()
-            } else {
-                "rlib".to_string()
-            },
-        });
+        register_fetched_crate(&mut rmakefile.libraries, fetched);
     }
 
     // Validate cross-references now that fetched crates are known targets.
     parser::validate_references(&rmakefile, &[])?;
 
     // Discover pre-built external crates (lib*.rlib) for --extern flags.
-    let extern_libs = discover_extern_libs();
+    // Declared targets are compiled by this RMakefile, so they must not be
+    // picked up as pre-built externs (that would shadow the fresh artifact).
+    let extern_libs = discover_extern_libs_excluding(&rmakefile);
 
     preflight::preflight(
         &rmakefile,
         release,
         linker,
+        target,
         &extern_libs,
         &[PathBuf::from(".")],
     )?;
@@ -151,34 +193,43 @@ fn run_build(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
         .as_ref()
         .map(|project| project.edition.as_str())
         .unwrap_or("2021");
-    let profile = profile_flag(release);
+    let profile = format!("{}-{}", profile_flag(release), target.unwrap_or("native"));
 
     // Restore any cached library artifacts before invoking ninja so an
-    // unchanged library is not recompiled.
-    for library in &rmakefile.libraries {
+    // unchanged library is not recompiled. cdylib outputs are not rlibs, so
+    // they are never cached.
+    for library in rmakefile
+        .libraries
+        .iter()
+        .filter(|lib| lib.crate_type != "cdylib")
+    {
         let hash = cache::compile_hash(
             &library.name,
             edition,
             &library.sources,
             &compile_options_for(&library.name, &rmakefile),
-            profile,
+            &profile,
         );
         let output = format!("lib{}.rlib", library.name);
         cache.restore_library(&library.name, &hash, Path::new(&output))?;
     }
 
-    let ninja = generator::generate(&rmakefile, release, linker)?;
+    let ninja = generator::generate(&rmakefile, release, linker, target)?;
     std::fs::write(NINJA_FILE, ninja)?;
     executor::execute(NINJA_FILE)?;
 
     // Store newly built library artifacts in the cache.
-    for library in &rmakefile.libraries {
+    for library in rmakefile
+        .libraries
+        .iter()
+        .filter(|lib| lib.crate_type != "cdylib")
+    {
         let hash = cache::compile_hash(
             &library.name,
             edition,
             &library.sources,
             &compile_options_for(&library.name, &rmakefile),
-            profile,
+            &profile,
         );
         let built = format!("lib{}.rlib", library.name);
         cache.store_library(&library.name, &hash, Path::new(&built))?;
@@ -186,7 +237,7 @@ fn run_build(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn run_check(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
+fn run_check(file: &str, release: bool, linker: Option<&str>, target: Option<&str>) -> Result<()> {
     let content = std::fs::read_to_string(file)?;
     let mut rmakefile = parser::parse(&content)?;
 
@@ -194,25 +245,18 @@ fn run_check(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
     let fetcher = fetcher::Fetcher::new()?;
     for fetch in &rmakefile.fetches {
         let fetched = fetcher.fetch(&fetch.name, &fetch.version)?;
-        rmakefile.libraries.push(parser::RustLibrary {
-            name: fetched.crate_name.clone(),
-            sources: vec![fetched.lib_path.to_string_lossy().to_string()],
-            crate_type: if fetched.is_proc_macro {
-                "proc-macro".to_string()
-            } else {
-                "rlib".to_string()
-            },
-        });
+        register_fetched_crate(&mut rmakefile.libraries, fetched);
     }
     parser::validate_references(&rmakefile, &[])?;
 
     // Discover pre-built external crates (lib*.rlib) for --extern flags.
-    let extern_libs = discover_extern_libs();
+    let extern_libs = discover_extern_libs_excluding(&rmakefile);
 
     preflight::preflight(
         &rmakefile,
         release,
         linker,
+        target,
         &extern_libs,
         &[PathBuf::from(".")],
     )?;
@@ -220,10 +264,36 @@ fn run_check(file: &str, release: bool, linker: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Pre-built external crates, excluding names declared as targets in the
+/// RMakefile (those are rebuilt by this project).
+fn discover_extern_libs_excluding(rmakefile: &parser::RMakefile) -> Vec<(String, PathBuf)> {
+    let declared: std::collections::HashSet<&str> = rmakefile
+        .libraries
+        .iter()
+        .map(|library| library.name.as_str())
+        .collect();
+    discover_extern_libs()
+        .into_iter()
+        .filter(|(name, _)| !declared.contains(name.as_str()))
+        .collect()
+}
+
 fn run_clean_cache() -> Result<()> {
     let cache = cache::Cache::new()?;
     cache.clean()?;
     eprintln!("rmake: cleaned cache directory");
+    Ok(())
+}
+
+fn run_from_cargo(output: &str, force: bool, print: bool) -> Result<()> {
+    let current_dir = std::env::current_dir()?;
+    let content = converter::convert_dir(&current_dir)?;
+    if print {
+        print!("{content}");
+    } else {
+        converter::write_rmakefile(Path::new(output), &content, force)?;
+        eprintln!("rmake: wrote {output}");
+    }
     Ok(())
 }
 

@@ -157,11 +157,11 @@ mod tests {
         let sources = vec!["a.rs".to_string()];
         let base = compile_hash("lib", "2021", &sources, &[], "debug");
         assert_ne!(base, compile_hash("lib", "2021", &sources, &[], "release"));
-        assert_ne!(base, compile_hash("lib", "2021", &sources, &["-W".to_string()], "debug"));
         assert_ne!(
             base,
-            compile_hash("other", "2021", &sources, &[], "debug")
+            compile_hash("lib", "2021", &sources, &["-W".to_string()], "debug")
         );
+        assert_ne!(base, compile_hash("other", "2021", &sources, &[], "debug"));
     }
 
     #[test]
@@ -194,10 +194,7 @@ mod tests {
 
         let cache = Cache::new_in(dir.clone())?;
         let expected = cache.cache_path("my_utils", "deadbeef");
-        assert_eq!(
-            expected,
-            cache.libs_dir().join("my_utils-deadbeef.rlib")
-        );
+        assert_eq!(expected, cache.libs_dir().join("my_utils-deadbeef.rlib"));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

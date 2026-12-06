@@ -4,3 +4,8 @@ build.ninja
 examples/hello/hello
 examples/multi_target/calc
 examples/multi_target/libmath_lib.rlib
+# Agent workspace metadata
+.openhands/
+
+# Node (VS Code extension manifest tooling)
+node_modules/

@@ -1,15 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::path::Path;
 
 use anyhow::Result;
 
 use crate::parser::RMakefile;
 
-const RUSTC_RULE: &str = "rule rustc\n  command = rustc $rustc_flags -o $out $in\n  description = RUSTC $out\n";
+const RUSTC_RULE: &str =
+    "rule rustc\n  command = rustc $rustc_flags -o $out $in\n  description = RUSTC $out\n";
 
 const CC_RULE: &str = "rule cc\n  command = gcc $cflags -c $in -o $out\n  description = CC $out\n";
 
-const CXX_RULE: &str = "rule cxx\n  command = g++ $cxxflags -c $in -o $out\n  description = CXX $out\n";
+const CXX_RULE: &str =
+    "rule cxx\n  command = g++ $cxxflags -c $in -o $out\n  description = CXX $out\n";
 
 const AR_RULE: &str = "rule ar\n  command = ar rcs $out $in\n  description = AR $out\n";
 
@@ -48,6 +51,7 @@ pub fn generate(
     rmakefile: &RMakefile,
     release: bool,
     linker: Option<&str>,
+    target: Option<&str>,
 ) -> Result<String> {
     let mut out = String::new();
     out.push_str(RUSTC_RULE);
@@ -57,11 +61,22 @@ pub fn generate(
     out.push('\n');
 
     let edition = edition(rmakefile);
-    let profile_flags = if release {
-        RELEASE_FLAGS
-    } else {
-        DEBUG_FLAGS
-    };
+    let profile_flags = if release { RELEASE_FLAGS } else { DEBUG_FLAGS };
+
+    // Names of targets this RMakefile builds. Used to distinguish freshly
+    // built libraries from pre-built externs discovered in the project root.
+    let rust_lib_names: HashSet<&str> = rmakefile
+        .libraries
+        .iter()
+        .map(|library| library.name.as_str())
+        .collect();
+    let mut c_lib_names: HashSet<&str> = HashSet::new();
+    for cl in &rmakefile.c_libraries {
+        c_lib_names.insert(cl.name.as_str());
+    }
+    for cl in &rmakefile.cpp_libraries {
+        c_lib_names.insert(cl.name.as_str());
+    }
 
     // Merge link dependencies per target (multiple target_link_crates lines merge).
     let mut link_deps: HashMap<String, Vec<String>> = HashMap::new();
@@ -105,8 +120,16 @@ pub fn generate(
     // --- C libraries: compile each source to .o, then archive into .a ---
     for c_lib in &rmakefile.c_libraries {
         let incs = include_dirs.get(&c_lib.name).cloned().unwrap_or_default();
-        let inc_flags: String = incs.iter().map(|d| format!("-I{}", d)).collect::<Vec<_>>().join(" ");
-        let cflags_str = if inc_flags.is_empty() { String::new() } else { format!("cflags = {}", inc_flags) };
+        let inc_flags: String = incs
+            .iter()
+            .map(|d| format!("-I{}", d))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cflags_str = if inc_flags.is_empty() {
+            String::new()
+        } else {
+            format!("cflags = {}", inc_flags)
+        };
 
         let object_files: Vec<String> = c_lib
             .sources
@@ -139,8 +162,16 @@ pub fn generate(
     // --- C++ libraries: compile each source to .o, then archive into .a ---
     for cpp_lib in &rmakefile.cpp_libraries {
         let incs = include_dirs.get(&cpp_lib.name).cloned().unwrap_or_default();
-        let inc_flags: String = incs.iter().map(|d| format!("-I{}", d)).collect::<Vec<_>>().join(" ");
-        let cxxflags_str = if inc_flags.is_empty() { String::new() } else { format!("cxxflags = {}", inc_flags) };
+        let inc_flags: String = incs
+            .iter()
+            .map(|d| format!("-I{}", d))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cxxflags_str = if inc_flags.is_empty() {
+            String::new()
+        } else {
+            format!("cxxflags = {}", inc_flags)
+        };
 
         let object_files: Vec<String> = cpp_lib
             .sources
@@ -171,24 +202,14 @@ pub fn generate(
 
     // --- Rust libraries ---
     for library in &rmakefile.libraries {
-        let deps = link_deps
-            .get(&library.name)
-            .cloned()
-            .unwrap_or_default();
-        let mut c_lib_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for cl in &rmakefile.c_libraries {
-            c_lib_names.insert(cl.name.as_str());
-        }
-        for cl in &rmakefile.cpp_libraries {
-            c_lib_names.insert(cl.name.as_str());
-        }
+        let deps = link_deps.get(&library.name).cloned().unwrap_or_default();
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         let rust_deps: Vec<&str> = deps
             .iter()
             .filter(|d| !c_lib_names.contains(d.as_str()))
             .map(|s| s.as_str())
             .collect();
-        let order_only = order_only_inputs(&dep_refs, &c_lib_names);
+        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &rust_lib_names);
         let extern_flags = extern_flags(&rust_deps);
         let lib_path_flag = if rust_deps.is_empty() {
             String::new()
@@ -203,21 +224,25 @@ pub fn generate(
             extern_flags,
             lib_path_flag,
         ];
+        if let Some(triple) = target {
+            flags.push(format!("--target {triple}"));
+        }
         // Proc-macro crates need the `proc_macro` compiler plugin available.
         if library.crate_type == "proc-macro" {
             flags.push("--extern proc_macro".to_string());
         }
         flags.extend(compile_options_for(&library.name, rmakefile));
         // Add -l flags for C/C++ and system library dependencies.
-        let native_lib_flags = native_lib_flags_for(&library.name, &link_deps, &system_libs);
+        let native_lib_flags =
+            native_lib_flags_for(&library.name, &link_deps, &system_libs, &c_lib_names);
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
-            "build lib{}.rlib: rustc {}{}",
-            library.name,
+            "build {}: rustc {}{}",
+            library_output(library, target),
             library.sources.join(" "),
             order_only
         )?;
@@ -227,24 +252,14 @@ pub fn generate(
 
     // --- Rust executables ---
     for executable in &rmakefile.executables {
-        let deps = link_deps
-            .get(&executable.name)
-            .cloned()
-            .unwrap_or_default();
-        let mut c_lib_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for cl in &rmakefile.c_libraries {
-            c_lib_names.insert(cl.name.as_str());
-        }
-        for cl in &rmakefile.cpp_libraries {
-            c_lib_names.insert(cl.name.as_str());
-        }
+        let deps = link_deps.get(&executable.name).cloned().unwrap_or_default();
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         let rust_deps: Vec<&str> = deps
             .iter()
             .filter(|d| !c_lib_names.contains(d.as_str()))
             .map(|s| s.as_str())
             .collect();
-        let order_only = order_only_inputs(&dep_refs, &c_lib_names);
+        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &rust_lib_names);
         let extern_flags = extern_flags(&rust_deps);
         let lib_path_flag = if rust_deps.is_empty() {
             String::new()
@@ -257,6 +272,9 @@ pub fn generate(
             extern_flags,
             lib_path_flag,
         ];
+        if let Some(triple) = target {
+            flags.push(format!("--target {triple}"));
+        }
         // A per-target linker (set_target_linker) takes precedence over the
         // CLI-supplied linker.
         let effective_linker = target_linker(&executable.name, rmakefile).or(linker);
@@ -265,7 +283,8 @@ pub fn generate(
         }
         flags.extend(compile_options_for(&executable.name, rmakefile));
         // Add -l flags for C/C++ and system library dependencies.
-        let native_lib_flags = native_lib_flags_for(&executable.name, &link_deps, &system_libs);
+        let native_lib_flags =
+            native_lib_flags_for(&executable.name, &link_deps, &system_libs, &c_lib_names);
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
@@ -281,11 +300,19 @@ pub fn generate(
         out.push('\n');
     }
 
-    // Default target: first executable, otherwise first library/C lib/C++ lib.
+    // Default target: first executable, otherwise the first cdylib (the
+    // primary deliverable for library-only projects), otherwise the first
+    // library/C lib/C++ lib.
     if let Some(first) = rmakefile.executables.first() {
         writeln!(out, "default {}", first.name)?;
+    } else if let Some(cdylib) = rmakefile
+        .libraries
+        .iter()
+        .find(|library| library.crate_type == "cdylib")
+    {
+        writeln!(out, "default {}", library_output(cdylib, target))?;
     } else if let Some(first) = rmakefile.libraries.first() {
-        writeln!(out, "default lib{}.rlib", first.name)?;
+        writeln!(out, "default {}", library_output(first, target))?;
     } else if let Some(first) = rmakefile.c_libraries.first() {
         writeln!(out, "default lib{}.a", first.name)?;
     } else if let Some(first) = rmakefile.cpp_libraries.first() {
@@ -295,21 +322,40 @@ pub fn generate(
     Ok(out)
 }
 
+/// Output file name for a Rust library target.
+///
+/// `rlib`/`proc-macro` targets produce `lib<name>.rlib`. `cdylib` targets
+/// produce `<name>.wasm` on WebAssembly targets and `lib<name>.so` otherwise.
+fn library_output(library: &crate::parser::RustLibrary, target: Option<&str>) -> String {
+    if library.crate_type == "cdylib" {
+        if target.is_some_and(|triple| triple.starts_with("wasm32")) {
+            format!("{}.wasm", library.name)
+        } else {
+            format!("lib{}.so", library.name)
+        }
+    } else {
+        format!("lib{}.rlib", library.name)
+    }
+}
+
 /// Native library flags (-L and -l) for a Rust target that links C/C++ or
-/// system libraries.
+/// system libraries. Rust library dependencies are linked via `--extern` and
+/// must not produce `-l` flags.
 fn native_lib_flags_for(
     target: &str,
     link_deps: &HashMap<String, Vec<String>>,
     system_libs: &HashMap<String, Vec<String>>,
+    c_lib_names: &HashSet<&str>,
 ) -> String {
     let mut flags: Vec<String> = Vec::new();
 
     // Collect C/C++ library dependencies (these produce .a files).
     if let Some(deps) = link_deps.get(target) {
         for dep in deps {
-            // C/C++ libraries produce lib<dep>.a in the project root.
-            flags.push("-L .".to_string());
-            flags.push(format!("-l{}", dep));
+            if c_lib_names.contains(dep.as_str()) {
+                flags.push("-L .".to_string());
+                flags.push(format!("-l{}", dep));
+            }
         }
     }
 
@@ -343,9 +389,25 @@ fn target_linker<'a>(target: &str, rmakefile: &'a RMakefile) -> Option<&'a str> 
 }
 
 /// Flags that make each dependency crate available to rustc.
+///
+/// Pre-built externs may be `.rlib` or `.so`/`.dylib` (proc-macro) files. When
+/// the artifact is not present yet (it is being built by this run), fall back
+/// to the conventional `lib<name>.rlib` name.
 fn extern_flags(deps: &[&str]) -> String {
     deps.iter()
-        .map(|dep| format!("--extern {}=lib{}.rlib", dep, dep))
+        .map(|dep| {
+            let candidates = [
+                format!("lib{dep}.rlib"),
+                format!("lib{dep}.so"),
+                format!("lib{dep}.dylib"),
+            ];
+            let path = candidates
+                .iter()
+                .find(|candidate| Path::new(candidate).exists())
+                .cloned()
+                .unwrap_or_else(|| candidates[0].clone());
+            format!("--extern {dep}={path}")
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -353,22 +415,31 @@ fn extern_flags(deps: &[&str]) -> String {
 /// Order-only ninja dependencies so a target rebuilds when a library changes
 /// and ninja builds libraries before dependents, without passing the rlib as a
 /// rustc source input.
+///
+/// Only targets declared in this RMakefile become order-only inputs; pre-built
+/// externs (files already on disk) are not built by ninja.
 /// `c_lib_names` is the set of C/C++ library names (which produce `.a` files
 /// instead of `.rlib` files).
-fn order_only_inputs(deps: &[&str], c_lib_names: &std::collections::HashSet<&str>) -> String {
-    if deps.is_empty() {
+fn order_only_inputs(
+    deps: &[&str],
+    c_lib_names: &HashSet<&str>,
+    rust_lib_names: &HashSet<&str>,
+) -> String {
+    let parts: Vec<String> = deps
+        .iter()
+        .filter_map(|dep| {
+            if c_lib_names.contains(dep) {
+                Some(format!("lib{}.a", dep))
+            } else if rust_lib_names.contains(dep) {
+                Some(format!("lib{}.rlib", dep))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if parts.is_empty() {
         String::new()
     } else {
-        let parts: Vec<String> = deps
-            .iter()
-            .map(|dep| {
-                if c_lib_names.contains(dep) {
-                    format!("lib{}.a", dep)
-                } else {
-                    format!("lib{}.rlib", dep)
-                }
-            })
-            .collect();
         format!(" || {}", parts.join(" "))
     }
 }
@@ -410,25 +481,21 @@ mod tests {
     #[test]
     fn generate_hello_ninja_debug() {
         let makefile = empty_makefile();
-        let ninja = generate(&makefile, false, None).unwrap();
+        let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule rustc"));
         assert!(ninja.contains("rule cc"));
         assert!(ninja.contains("rule cxx"));
         assert!(ninja.contains("rule ar"));
         assert!(ninja.contains("build hello: rustc src/main.rs"));
-        assert!(ninja.contains(
-            "rustc_flags = --edition 2021 -C opt-level=0 -C debuginfo=2"
-        ));
+        assert!(ninja.contains("rustc_flags = --edition 2021 -C opt-level=0 -C debuginfo=2"));
         assert!(ninja.contains("default hello"));
     }
 
     #[test]
     fn generate_hello_ninja_release() {
         let makefile = empty_makefile();
-        let ninja = generate(&makefile, true, None).unwrap();
-        assert!(ninja.contains(
-            "rustc_flags = --edition 2021 -C opt-level=3 -C debuginfo=0"
-        ));
+        let ninja = generate(&makefile, true, None, None).unwrap();
+        assert!(ninja.contains("rustc_flags = --edition 2021 -C opt-level=3 -C debuginfo=0"));
     }
 
     #[test]
@@ -452,7 +519,7 @@ mod tests {
             include_dirs: vec![],
             system_libs: vec![],
         };
-        let ninja = generate(&makefile, false, None).unwrap();
+        let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule cc"));
         assert!(ninja.contains("rule ar"));
         assert!(ninja.contains("build c_src/math_utils.o: cc c_src/math_utils.c"));
@@ -484,7 +551,7 @@ mod tests {
             }],
             system_libs: vec![],
         };
-        let ninja = generate(&makefile, false, None).unwrap();
+        let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("build c_src/math_utils.o: cc c_src/math_utils.c"));
         assert!(ninja.contains("cflags = -Iinclude"));
     }
@@ -510,7 +577,7 @@ mod tests {
             include_dirs: vec![],
             system_libs: vec![],
         };
-        let ninja = generate(&makefile, false, None).unwrap();
+        let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule cxx"));
         assert!(ninja.contains("rule ar"));
         assert!(ninja.contains("build cpp_src/math_utils.o: cxx cpp_src/math_utils.cpp"));
@@ -544,7 +611,7 @@ mod tests {
             include_dirs: vec![],
             system_libs: vec![],
         };
-        let ninja = generate(&makefile, false, None).unwrap();
+        let ninja = generate(&makefile, false, None, None).unwrap();
         // The executable depends on the C archive (order-only).
         assert!(ninja.contains("build demo: rustc src/main.rs || libc_math.a"));
         // rustc is told to link the C library.
@@ -575,7 +642,7 @@ mod tests {
                 libs: vec!["m".into(), "pthread".into()],
             }],
         };
-        let ninja = generate(&makefile, false, None).unwrap();
+        let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("-lm"));
         assert!(ninja.contains("-lpthread"));
     }
@@ -608,7 +675,7 @@ mod tests {
             include_dirs: vec![],
             system_libs: vec![],
         };
-        let ninja = generate(&makefile, false, None).unwrap();
+        let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
         assert!(ninja.contains("build calc: rustc src/main.rs || libmath_lib.rlib"));
         assert!(ninja.contains("--extern math_lib=libmath_lib.rlib -L ."));
