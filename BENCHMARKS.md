@@ -257,6 +257,78 @@ generation. For large projects:
 `rustc` flags (e.g., `-A dead_code`, `-D warnings`, `--cfg feature`),
 giving fine-grained control without affecting other targets.
 
+## Ruffle Web Player: Real-World Benchmark (v0.7.0)
+
+The benchmark above uses a three-crate project. This section repeats the
+comparison on **Ruffle's WebAssembly player**, a ~300-crate workspace with
+procedural macros, build scripts, and a `cdylib` output.
+
+| Setting | Value |
+|---------|-------|
+| Project | `ruffle_prod/web` (`ruffle_web` crate) |
+| Target | `wasm32-unknown-unknown` |
+| Profile | release |
+| Command (Cargo) | `cargo build -p ruffle_web --release --target wasm32-unknown-unknown` |
+| Command (RMake) | `rmake build --release --target wasm32-unknown-unknown` |
+| Machine | 4 vCPU Linux container, warm page cache |
+| Rust | 1.100.1 |
+| Ninja | 1.12.1 |
+
+### Cold build (all artifacts and caches removed)
+
+| Tool | Wall time | Peak RSS | `ruffle_web.wasm` |
+|------|-----------|----------|-------------------|
+| Cargo 1.100.1 | **225.23 s** (3:45) | 1.72 GB | 18,093,397 B |
+| RMake 0.7.0 | **290.83 s** (4:51) | 1.75 GB | 18,508,509 B |
+| Ratio | 1.29x slower | 1.02x | 2.3% larger |
+
+### Incremental build (`touch web/src/lib.rs`)
+
+| Tool | Mean ± σ (3 runs) |
+|------|-------------------|
+| Cargo | **6.85 s ± 0.14 s** |
+| RMake 0.7.0 | **13.78 s ± 0.25 s** |
+| Ratio | 2.01x slower |
+
+### Effect of the v0.7 compiler tuning
+
+Measured on the same machine and target, changing only RMake's flags:
+
+| Configuration | Cold build |
+|---------------|------------|
+| `codegen-units=4`, embedded bitcode | 308 s |
+| `codegen-units=1`, `embed-bitcode=no` | 294 s |
+| `codegen-units=1` deps + `16` final, `embed-bitcode=no`, `panic=abort` | **291 s** |
+
+`embed-bitcode=no` and one codegen unit per dependency crate each removed tens
+of seconds. Ninja already runs several `rustc` processes in parallel; giving
+each crate its own LLVM worker pool oversubscribed the four available cores.
+The final binary keeps 16 codegen units, where intra-crate parallelism pays off.
+
+`panic=abort` did not change the cold build time measurably (309 s with and
+without it), but it removes unwind tables from the WASM output.
+
+### What still makes Cargo faster
+
+Cargo coordinates `rustc` codegen threads through a jobserver, so the total
+number of LLVM workers matches the CPU count. RMake invokes independent
+`rustc` processes under Ninja without a shared jobserver, so per-crate codegen
+units have to be tuned by hand. Cargo also passes `-C strip=debuginfo` and
+`-C metadata`, and compiles the `cdylib` and `rlib` in one invocation.
+
+### Decentralized dependency validation
+
+A separate integration project used all three new directives:
+
+```rmake
+fetch_git(itoa URL "https://github.com/dtolnay/itoa.git" TAG 1.0.15)
+fetch_url(ryu URL "https://static.crates.io/crates/ryu/ryu-1.0.20.crate")
+fetch_local(localmath PATH "/tmp/localmath")
+```
+
+`rmake build --release` fetched and compiled all three sources; the resulting
+binary printed `itoa=42`, `ryu=1.5`, and `local=42`.
+
 ## Reproducing the Benchmarks
 
 ### Prerequisites

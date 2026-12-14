@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.7.0";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",
@@ -33,7 +33,7 @@ RMake: a fast, CMake-inspired build tool for Rust.
 Usage: rmake [COMMAND]
 
 Commands:
-  build        Parse the RMakefile, run preflight checks, generate build.ninja and build with ninja
+  build        Parse the RMakefile, generate build.ninja and build with ninja
   check        Parse the RMakefile and run preflight checks without invoking ninja
   test         Build and run test targets declared with add_rust_test
   why-slow     Show the slowest steps recorded in .ninja_log
@@ -50,7 +50,10 @@ Options:
 ";
 
 const BUILD_HELP: &str = "\
-Parse the RMakefile, run preflight checks, generate build.ninja and build with ninja
+Parse the RMakefile, generate build.ninja and build with ninja
+
+Preflight is skipped by default; ninja stops at the first compiler error.
+Use --preflight to run the full parallel preflight pass first.
 
 Usage: rmake build [OPTIONS]
 
@@ -59,6 +62,8 @@ Options:
       --release          Build in release mode (optimized)
       --linker <LINKER>  Use the given linker for executables (e.g. mold or lld)
       --target <TARGET>  Compile for the given target triple (e.g. wasm32-unknown-unknown)
+      --preflight        Run full preflight checks before invoking ninja
+      --no-preflight     Skip preflight checks (default; kept for compatibility)
   -h, --help             Print help
 ";
 
@@ -152,6 +157,7 @@ pub enum Commands {
         release: bool,
         linker: Option<String>,
         target: Option<String>,
+        skip_preflight: bool,
     },
     Check {
         file: Option<String>,
@@ -182,6 +188,8 @@ pub enum Commands {
         force: bool,
         print: bool,
         convert_build_rs: bool,
+        target: Option<String>,
+        workspace: bool,
     },
     ConvertBuildRs {
         path: String,
@@ -200,6 +208,7 @@ pub fn run() -> Result<()> {
             release: false,
             linker: None,
             target: None,
+            skip_preflight: false,
         }),
     }
 }
@@ -211,11 +220,13 @@ fn dispatch(command: Commands) -> Result<()> {
             release,
             linker,
             target,
+            skip_preflight,
         } => run_build(
             file.as_deref(),
             release,
             linker.as_deref(),
             target.as_deref(),
+            skip_preflight,
         ),
         Commands::Check {
             file,
@@ -255,7 +266,16 @@ fn dispatch(command: Commands) -> Result<()> {
             force,
             print,
             convert_build_rs,
-        } => run_from_cargo(&output, force, print, convert_build_rs),
+            target,
+            workspace,
+        } => run_from_cargo(
+            &output,
+            force,
+            print,
+            convert_build_rs,
+            target.as_deref(),
+            workspace,
+        ),
         Commands::ConvertBuildRs {
             path,
             output,
@@ -299,6 +319,7 @@ fn parse_build(args: &[String]) -> Result<Commands> {
     let mut release = false;
     let mut linker = None;
     let mut target = None;
+    let mut skip_preflight = true;
     let mut index = 0;
     while index < args.len() {
         let argument = args[index].as_str();
@@ -307,6 +328,8 @@ fn parse_build(args: &[String]) -> Result<Commands> {
             "--release" => release = true,
             "--linker" => linker = Some(take_value(args, &mut index, "--linker")?),
             "--target" => target = Some(take_value(args, &mut index, "--target")?),
+            "--preflight" => skip_preflight = false,
+            "--no-preflight" => skip_preflight = true,
             "-h" | "--help" => {
                 print!("{BUILD_HELP}");
                 std::process::exit(0);
@@ -330,6 +353,7 @@ fn parse_build(args: &[String]) -> Result<Commands> {
         release,
         linker,
         target,
+        skip_preflight,
     })
 }
 
@@ -516,6 +540,8 @@ fn parse_from_cargo(args: &[String]) -> Result<Commands> {
     let mut force = false;
     let mut print = false;
     let mut convert_build_rs = false;
+    let mut target = None;
+    let mut workspace = false;
     let mut index = 0;
     while index < args.len() {
         let argument = args[index].as_str();
@@ -524,12 +550,17 @@ fn parse_from_cargo(args: &[String]) -> Result<Commands> {
             "--force" => force = true,
             "--print" => print = true,
             "--convert-build-rs" => convert_build_rs = true,
+            "--target" => target = Some(take_value(args, &mut index, "--target")?),
+            "--workspace" => workspace = true,
             "-h" | "--help" => {
                 print!("{FROM_CARGO_HELP}");
                 std::process::exit(0);
             }
             _ if argument.starts_with("--output=") => {
                 output = argument["--output=".len()..].to_string()
+            }
+            _ if argument.starts_with("--target=") => {
+                target = Some(argument["--target=".len()..].to_string())
             }
             other => bail!("unknown option '{other}' for 'from-cargo'\n\n{FROM_CARGO_HELP}"),
         }
@@ -540,6 +571,8 @@ fn parse_from_cargo(args: &[String]) -> Result<Commands> {
         force,
         print,
         convert_build_rs,
+        target,
+        workspace,
     })
 }
 
@@ -684,6 +717,18 @@ fn prepare_project(file: Option<&str>) -> Result<parser::RMakefile> {
         let fetched = fetcher.fetch(&fetch.name, &fetch.version)?;
         register_fetched_crate(&mut rmakefile.libraries, fetched);
     }
+    for fetch in &rmakefile.fetch_gits {
+        let fetched = fetcher.fetch_git(&fetch.name, &fetch.url, fetch.reference.as_ref())?;
+        register_fetched_crate(&mut rmakefile.libraries, fetched);
+    }
+    for fetch in &rmakefile.fetch_urls {
+        let fetched = fetcher.fetch_url(&fetch.name, &fetch.url, fetch.sha256.as_deref())?;
+        register_fetched_crate(&mut rmakefile.libraries, fetched);
+    }
+    for fetch in &rmakefile.fetch_locals {
+        let fetched = fetcher.fetch_local(&fetch.name, Path::new(&fetch.path))?;
+        register_fetched_crate(&mut rmakefile.libraries, fetched);
+    }
 
     // Resolve find_system_library declarations before validation/generation.
     parser::resolve_system_libraries(&mut rmakefile)?;
@@ -702,7 +747,12 @@ fn edition_of(rmakefile: &parser::RMakefile) -> &str {
 }
 
 fn cache_profile(release: bool, target: Option<&str>) -> String {
-    format!("{}-{}", profile_flag(release), target.unwrap_or("native"))
+    format!(
+        "{}-{}-{}",
+        profile_flag(release),
+        target.unwrap_or("native"),
+        generator::turbo_cache_tag(release, target)
+    )
 }
 
 /// Resolve cache keys for every cacheable library in the project.
@@ -759,6 +809,7 @@ fn run_build(
     release: bool,
     linker: Option<&str>,
     target: Option<&str>,
+    skip_preflight: bool,
 ) -> Result<()> {
     let mut rmakefile = prepare_project(file)?;
     build_script::execute_all(&mut rmakefile, release, target)?;
@@ -768,15 +819,17 @@ fn run_build(
     // picked up as pre-built externs (that would shadow the fresh artifact).
     let extern_libs = discover_extern_libs_excluding(&rmakefile);
 
-    preflight::preflight(
-        &rmakefile,
-        release,
-        linker,
-        target,
-        &extern_libs,
-        &[PathBuf::from(".")],
-        false,
-    )?;
+    if !skip_preflight {
+        preflight::preflight(
+            &rmakefile,
+            release,
+            linker,
+            target,
+            &extern_libs,
+            &[PathBuf::from(".")],
+            false,
+        )?;
+    }
     maybe_log_linker_autodetection(linker);
 
     let edition = edition_of(&rmakefile);
@@ -939,9 +992,13 @@ fn run_from_cargo(
     force: bool,
     print: bool,
     convert_build_rs: bool,
+    target: Option<&str>,
+    workspace: bool,
 ) -> Result<()> {
     let current_dir = std::env::current_dir()?;
-    let content = if convert_build_rs {
+    let content = if workspace || converter::detect_workspace(&current_dir) {
+        converter::convert_workspace_dir(&current_dir, target)?
+    } else if convert_build_rs {
         converter::convert_dir_with_options(&current_dir, true)?
     } else {
         converter::convert_dir(&current_dir)?
@@ -1015,11 +1072,13 @@ mod tests {
                 release,
                 linker,
                 target,
+                skip_preflight,
             } => {
                 assert_eq!(file.as_deref(), Some("Build.file"));
                 assert!(release);
                 assert!(linker.is_none());
                 assert_eq!(target.as_deref(), Some("wasm32-unknown-unknown"));
+                assert!(skip_preflight, "build skips preflight by default");
             }
             _ => panic!("expected build"),
         }
@@ -1108,6 +1167,7 @@ mod tests {
                 force,
                 print,
                 convert_build_rs,
+                ..
             } => {
                 assert_eq!(output, "RMakefile.gen");
                 assert!(force);
@@ -1272,6 +1332,48 @@ mod tests {
             "missing {name} binary in {}",
             directory.display()
         );
+    }
+
+    #[test]
+    fn builds_project_with_fetch_local_crate() {
+        let dir = test_dir("fetch-local");
+        let local = dir.join("local_math");
+        std::fs::create_dir_all(local.join("src")).unwrap();
+        std::fs::write(
+            local.join("Cargo.toml"),
+            "[package]\nname = \"local-math\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("src").join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+
+        let app = dir.join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(
+            app.join("src").join("main.rs"),
+            "fn main() { println!(\"{}\", local_math::add(2, 3)); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("RMakefile"),
+            "project(app EDITION 2021)\n\
+fetch_local(local_math PATH \"../local_math\")\n\
+add_rust_executable(app SOURCES src/main.rs)\n\
+target_link_crates(app PRIVATE local_math)\n",
+        )
+        .unwrap();
+
+        let output = run_rmake_build(&app);
+        assert!(
+            output.status.success(),
+            "build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_binary_exists(&app, "app");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -87,6 +87,87 @@ pub struct FetchCrate {
     pub version: String,
 }
 
+/// A git reference requested by `fetch_git`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchReference {
+    Tag(String),
+    Branch(String),
+    Rev(String),
+}
+
+/// A `fetch_git(<name> URL "<url>" [TAG|BRANCH|REV <ref>])` declaration.
+#[derive(Debug, Clone)]
+pub struct FetchGit {
+    pub name: String,
+    pub url: String,
+    pub reference: Option<FetchReference>,
+}
+
+/// A `fetch_url(<name> URL "<url>" [SHA256 "<hash>"])` declaration.
+#[derive(Debug, Clone)]
+pub struct FetchUrl {
+    pub name: String,
+    pub url: String,
+    pub sha256: Option<String>,
+}
+
+/// A `fetch_local(<name> PATH "<path>")` declaration.
+#[derive(Debug, Clone)]
+pub struct FetchLocal {
+    pub name: String,
+    pub path: String,
+}
+
+/// A single `target_crate_name(<target> <crate_name>)` declaration.
+///
+/// Lets a target use a unique RMake target name while keeping the Rust crate
+/// name (and therefore the `--extern` key) expected by dependents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetCrateName {
+    pub target: String,
+    pub crate_name: String,
+}
+
+/// A single `target_edition(<target> EDITION <edition>)` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetEdition {
+    pub target: String,
+    pub edition: String,
+}
+
+/// A single `target_features(<target> PRIVATE <features...>)` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFeatures {
+    pub target: String,
+    pub features: Vec<String>,
+}
+
+/// A single `target_env(<target> <NAME> <value>)` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetEnv {
+    pub target: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// A single `target_extern_alias(<target> <alias> <dependency>)` declaration.
+///
+/// Cargo permits renaming a dependency (`foo = { package = "bar" }`). The
+/// dependency target is still `bar`, but the source refers to it as `foo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternAlias {
+    pub target: String,
+    pub alias: String,
+    pub dependency: String,
+}
+
+/// A single `wasm_bindgen(<target> OUT_DIR <dir>)` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmBindgen {
+    pub target: String,
+    pub out_dir: String,
+}
+
 /// A single `add_c_library(<name> SOURCES <files...>)` declaration.
 ///
 /// C libraries are compiled with `gcc` and archived into `lib<name>.a`.
@@ -156,14 +237,23 @@ pub struct RMakefile {
     pub cpp_libraries: Vec<CppLibrary>,
     pub links: Vec<LinkCrates>,
     pub compile_options: Vec<CompileOptions>,
+    pub target_envs: Vec<TargetEnv>,
     pub target_linkers: Vec<TargetLinker>,
     pub fetches: Vec<FetchCrate>,
+    pub fetch_gits: Vec<FetchGit>,
+    pub fetch_urls: Vec<FetchUrl>,
+    pub fetch_locals: Vec<FetchLocal>,
     pub include_dirs: Vec<IncludeDirectories>,
     pub system_libs: Vec<SystemLibraries>,
     pub system_libraries: Vec<SystemLibrary>,
     pub subdirectories: Vec<String>,
     pub build_scripts: Vec<BuildScript>,
     pub build_script_outputs: Vec<crate::build_script::BuildScriptOutput>,
+    pub target_crate_names: Vec<TargetCrateName>,
+    pub target_editions: Vec<TargetEdition>,
+    pub target_features: Vec<TargetFeatures>,
+    pub extern_aliases: Vec<ExternAlias>,
+    pub wasm_bindgens: Vec<WasmBindgen>,
 }
 
 /// Parse the full contents of an RMakefile into an [`RMakefile`].
@@ -180,6 +270,9 @@ pub struct RMakefile {
 /// - `target_compile_options(<target> PRIVATE <flags...>)`
 /// - `set_target_linker(<target> <linker_name>)`
 /// - `fetch_crate(<name> VERSION <version>)`
+/// - `fetch_git(<name> URL "<url>" [TAG|BRANCH|REV <ref>])`
+/// - `fetch_url(<name> URL "<url>" [SHA256 "<hash>"])`
+/// - `fetch_local(<name> PATH "<path>")`
 /// - `target_include_directories(<target> PRIVATE <dirs...>)`
 /// - `target_link_system_libraries(<target> PRIVATE <libs...>)`
 /// - `add_subdirectory(<dir>)`
@@ -220,6 +313,11 @@ pub fn parse(content: &str) -> Result<RMakefile> {
                 library.crate_type = "cdylib".to_string();
                 makefile.libraries.push(library);
             }
+            "add_rust_proc_macro" => {
+                let mut library = parse_library(args, lineno + 1)?;
+                library.crate_type = "proc-macro".to_string();
+                makefile.libraries.push(library);
+            }
             "add_c_library" => {
                 makefile
                     .c_libraries
@@ -246,6 +344,21 @@ pub fn parse(content: &str) -> Result<RMakefile> {
             "fetch_crate" => {
                 makefile.fetches.push(parse_fetch_crate(args, lineno + 1)?);
             }
+            "fetch_git" => {
+                makefile
+                    .fetch_gits
+                    .push(parse_fetch_git(args, lineno + 1)?);
+            }
+            "fetch_url" => {
+                makefile
+                    .fetch_urls
+                    .push(parse_fetch_url(args, lineno + 1)?);
+            }
+            "fetch_local" | "add_local_crate" => {
+                makefile
+                    .fetch_locals
+                    .push(parse_fetch_local(args, lineno + 1)?);
+            }
             "target_include_directories" => {
                 makefile
                     .include_dirs
@@ -270,6 +383,41 @@ pub fn parse(content: &str) -> Result<RMakefile> {
                 makefile
                     .system_libraries
                     .push(parse_find_system_library(args, lineno + 1)?);
+            }
+            "target_crate_name" => {
+                makefile
+                    .target_crate_names
+                    .push(parse_target_crate_name(args, lineno + 1)?);
+            }
+            "target_edition" => {
+                makefile
+                    .target_editions
+                    .push(parse_target_edition(args, lineno + 1)?);
+            }
+            "target_env" => {
+                makefile
+                    .target_envs
+                    .push(parse_target_env(args, lineno + 1)?);
+            }
+            "target_features" => {
+                makefile
+                    .target_features
+                    .push(parse_target_features(args, lineno + 1)?);
+            }
+            "target_extern_alias" => {
+                makefile
+                    .extern_aliases
+                    .push(parse_extern_alias(args, lineno + 1)?);
+            }
+            "wasm_bindgen" => {
+                makefile
+                    .wasm_bindgens
+                    .push(parse_wasm_bindgen(args, lineno + 1)?);
+            }
+            "target_build_output" => {
+                makefile
+                    .build_script_outputs
+                    .push(parse_target_build_output(args, lineno + 1)?);
             }
             unknown => bail!("unknown directive '{unknown}' at line {}", lineno + 1),
         }
@@ -404,6 +552,9 @@ fn prefix_paths(makefile: &mut RMakefile, prefix: &Path) {
     for build_script in &mut makefile.build_scripts {
         build_script.source = join_prefix(prefix, &build_script.source);
     }
+    for fetch in &mut makefile.fetch_locals {
+        fetch.path = join_prefix(prefix, &fetch.path);
+    }
 }
 
 fn join_prefix(prefix: &Path, path: &str) -> String {
@@ -451,8 +602,12 @@ fn merge_makefile(root: &mut RMakefile, child: RMakefile) -> Result<()> {
     root.cpp_libraries.extend(child.cpp_libraries);
     root.links.extend(child.links);
     root.compile_options.extend(child.compile_options);
+    root.target_envs.extend(child.target_envs);
     root.target_linkers.extend(child.target_linkers);
     root.fetches.extend(child.fetches);
+    root.fetch_gits.extend(child.fetch_gits);
+    root.fetch_urls.extend(child.fetch_urls);
+    root.fetch_locals.extend(child.fetch_locals);
     root.include_dirs.extend(child.include_dirs);
     root.system_libs.extend(child.system_libs);
     root.system_libraries.extend(child.system_libraries);
@@ -544,6 +699,10 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
         ..RMakefile::default()
     };
 
+    let project_features = feature_names(project.and_then(|project| project.get("features")))
+        .or_else(|| feature_names(root.get("features")))
+        .unwrap_or_default();
+
     if let Some(workspace) = workspace {
         if let Some(members) = sources_from(workspace.get("members")) {
             makefile.subdirectories.extend(members);
@@ -567,6 +726,12 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                 makefile.build_scripts.push(BuildScript {
                     target: name.clone(),
                     source,
+                });
+            }
+            if let Some(features) = feature_names(table.get("features")) {
+                makefile.target_features.push(TargetFeatures {
+                    target: name.clone(),
+                    features,
                 });
             }
             makefile.executables.push(RustExecutable { name, sources });
@@ -598,6 +763,12 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                     source,
                 });
             }
+            if let Some(features) = feature_names(table.get("features")) {
+                makefile.target_features.push(TargetFeatures {
+                    target: name.clone(),
+                    features,
+                });
+            }
             makefile.libraries.push(RustLibrary {
                 name,
                 sources,
@@ -625,7 +796,42 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                     source,
                 });
             }
+            if let Some(features) = feature_names(table.get("features")) {
+                makefile.target_features.push(TargetFeatures {
+                    target: name.clone(),
+                    features,
+                });
+            }
             makefile.tests.push(RustTest { name, sources });
+        }
+    }
+
+    if !project_features.is_empty() {
+        let targets: Vec<String> = makefile
+            .executables
+            .iter()
+            .map(|target| target.name.clone())
+            .chain(makefile.libraries.iter().map(|target| target.name.clone()))
+            .chain(makefile.tests.iter().map(|target| target.name.clone()))
+            .collect();
+        for target in targets {
+            let configured = makefile
+                .target_features
+                .iter_mut()
+                .find(|configured| configured.target == target);
+            match configured {
+                Some(configured) => {
+                    for feature in &project_features {
+                        if !configured.features.contains(feature) {
+                            configured.features.push(feature.clone());
+                        }
+                    }
+                }
+                None => makefile.target_features.push(TargetFeatures {
+                    target,
+                    features: project_features.clone(),
+                }),
+            }
         }
     }
 
@@ -676,6 +882,20 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
     Ok(makefile)
 }
 
+fn feature_names(value: Option<&crate::toml::Value>) -> Option<Vec<String>> {
+    let values = value?.as_array()?;
+    let names: Vec<String> = values
+        .iter()
+        .filter_map(crate::toml::Value::as_str)
+        .map(str::to_string)
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
 fn sources_from(value: Option<&crate::toml::Value>) -> Option<Vec<String>> {
     match value {
         Some(crate::toml::Value::String(source)) => Some(vec![source.clone()]),
@@ -724,10 +944,23 @@ fn dependency_version(name: &str, value: &crate::toml::Value) -> Result<String> 
 
 /// Remove a trailing `#` comment from a line.
 fn strip_comment(line: &str) -> &str {
-    match line.find('#') {
-        Some(idx) => &line[..idx],
-        None => line,
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(active) if ch == active => quote = None,
+            Some(_) if ch == '\\' => escaped = true,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '#' => return &line[..index],
+            None => {}
+        }
     }
+    line
 }
 
 /// Split `NAME ( args )` into the directive name and the argument string.
@@ -856,13 +1089,25 @@ fn parse_link_crates(args: &str, lineno: usize) -> Result<LinkCrates> {
     })
 }
 
+fn parse_target_env(args: &str, lineno: usize) -> Result<TargetEnv> {
+    let tokens = split_quoted(args);
+    if tokens.len() != 3 {
+        bail!("expected '<target> <NAME> <value>' at line {lineno}");
+    }
+    Ok(TargetEnv {
+        target: tokens[0].clone(),
+        name: tokens[1].clone(),
+        value: tokens[2].clone(),
+    })
+}
+
 /// Parse the arguments of a `target_compile_options(...)` directive.
 fn parse_compile_options(args: &str, lineno: usize) -> Result<CompileOptions> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() < 3 || tokens[1] != "PRIVATE" {
         bail!("expected '<target> PRIVATE <flags...>' at line {lineno}");
     }
-    let flags: Vec<String> = tokens[2..].iter().map(|token| token.to_string()).collect();
+    let flags: Vec<String> = tokens[2..].iter().map(|token| unquote(token).to_string()).collect();
     if flags.is_empty() {
         bail!(
             "no compile flags listed for target '{}' at line {lineno}",
@@ -903,7 +1148,118 @@ fn parse_fetch_crate(args: &str, lineno: usize) -> Result<FetchCrate> {
     })
 }
 
+/// Parse the arguments of a `fetch_git(...)` directive.
+fn parse_fetch_git(args: &str, lineno: usize) -> Result<FetchGit> {
+    let tokens = split_quoted(args);
+    if tokens.len() < 3 || tokens[1] != "URL" {
+        bail!("expected '<name> URL \"<url>\" [TAG|BRANCH|REV <ref>]' at line {lineno}");
+    }
+    let name = unquote(&tokens[0]).to_string();
+    let url = unquote(&tokens[2]).to_string();
+    if name.is_empty() || url.is_empty() {
+        bail!("fetch_git requires a non-empty name and URL at line {lineno}");
+    }
+    let mut reference = None;
+    let mut index = 3;
+    while index < tokens.len() {
+        let kind = tokens[index].as_str();
+        let value = tokens.get(index + 1).map(|token| unquote(token)).unwrap_or("");
+        if value.is_empty() {
+            bail!("fetch_git {kind} requires a value at line {lineno}");
+        }
+        if reference.is_some() {
+            bail!("fetch_git accepts only one of TAG, BRANCH, or REV at line {lineno}");
+        }
+        reference = Some(match kind {
+            "TAG" => FetchReference::Tag(value.to_string()),
+            "BRANCH" => FetchReference::Branch(value.to_string()),
+            "REV" => FetchReference::Rev(value.to_string()),
+            other => bail!("unknown fetch_git option '{other}' at line {lineno}"),
+        });
+        index += 2;
+    }
+    Ok(FetchGit {
+        name,
+        url,
+        reference,
+    })
+}
+
+/// Parse the arguments of a `fetch_url(...)` directive.
+fn parse_fetch_url(args: &str, lineno: usize) -> Result<FetchUrl> {
+    let tokens = split_quoted(args);
+    if tokens.len() < 3 || tokens[1] != "URL" {
+        bail!("expected '<name> URL \"<url>\" [SHA256 \"<hash>\"]' at line {lineno}");
+    }
+    let name = unquote(&tokens[0]).to_string();
+    let url = unquote(&tokens[2]).to_string();
+    if name.is_empty() || url.is_empty() {
+        bail!("fetch_url requires a non-empty name and URL at line {lineno}");
+    }
+    let mut sha256 = None;
+    let mut index = 3;
+    while index < tokens.len() {
+        match tokens[index].as_str() {
+            "SHA256" => {
+                let value = tokens.get(index + 1).map(|token| unquote(token)).unwrap_or("");
+                if value.is_empty() {
+                    bail!("fetch_url SHA256 requires a value at line {lineno}");
+                }
+                sha256 = Some(value.to_ascii_lowercase());
+                index += 2;
+            }
+            other => bail!("unknown fetch_url option '{other}' at line {lineno}"),
+        }
+    }
+    Ok(FetchUrl { name, url, sha256 })
+}
+
+/// Parse the arguments of a `fetch_local(...)` / `add_local_crate(...)` directive.
+fn parse_fetch_local(args: &str, lineno: usize) -> Result<FetchLocal> {
+    let tokens = split_quoted(args);
+    if tokens.len() != 3 || tokens[1] != "PATH" {
+        bail!("expected '<name> PATH \"<path>\"' at line {lineno}");
+    }
+    let name = unquote(&tokens[0]).to_string();
+    let path = unquote(&tokens[2]).to_string();
+    if name.is_empty() || path.is_empty() {
+        bail!("fetch_local requires a non-empty name and path at line {lineno}");
+    }
+    Ok(FetchLocal { name, path })
+}
+
 /// Strip one pair of matching single or double quotes from a token.
+/// Split directive arguments on whitespace while preserving quoted values.
+fn split_quoted(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(active) if ch == active => quote = None,
+            Some(_) if ch == '\\' => escaped = true,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 fn unquote(token: &str) -> &str {
     let bytes = token.as_bytes();
     if bytes.len() >= 2 {
@@ -1029,6 +1385,133 @@ fn parse_target_build_script(args: &str, lineno: usize) -> Result<BuildScript> {
         target: target.to_string(),
         source: source.to_string(),
     })
+}
+
+fn parse_target_crate_name(args: &str, lineno: usize) -> Result<TargetCrateName> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() != 2 {
+        bail!("expected '<target> <crate_name>' at line {lineno}");
+    }
+    Ok(TargetCrateName {
+        target: unquote(tokens[0]).to_string(),
+        crate_name: unquote(tokens[1]).to_string(),
+    })
+}
+
+fn parse_target_edition(args: &str, lineno: usize) -> Result<TargetEdition> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() != 3 || tokens[1] != "EDITION" {
+        bail!("expected '<target> EDITION <edition>' at line {lineno}");
+    }
+    Ok(TargetEdition {
+        target: unquote(tokens[0]).to_string(),
+        edition: unquote(tokens[2]).to_string(),
+    })
+}
+
+fn parse_target_features(args: &str, lineno: usize) -> Result<TargetFeatures> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() < 3 || tokens[1] != "PRIVATE" {
+        bail!("expected '<target> PRIVATE <features...>' at line {lineno}");
+    }
+    let features = tokens[2..]
+        .iter()
+        .map(|token| unquote(token).to_string())
+        .collect();
+    Ok(TargetFeatures {
+        target: unquote(tokens[0]).to_string(),
+        features,
+    })
+}
+
+fn parse_extern_alias(args: &str, lineno: usize) -> Result<ExternAlias> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() != 3 {
+        bail!("expected '<target> <alias> <dependency>' at line {lineno}");
+    }
+    Ok(ExternAlias {
+        target: unquote(tokens[0]).to_string(),
+        alias: unquote(tokens[1]).to_string(),
+        dependency: unquote(tokens[2]).to_string(),
+    })
+}
+
+fn parse_wasm_bindgen(args: &str, lineno: usize) -> Result<WasmBindgen> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() != 3 || tokens[1] != "OUT_DIR" {
+        bail!("expected '<target> OUT_DIR <dir>' at line {lineno}");
+    }
+    Ok(WasmBindgen {
+        target: unquote(tokens[0]).to_string(),
+        out_dir: unquote(tokens[2]).to_string(),
+    })
+}
+
+fn parse_target_build_output(
+    args: &str,
+    lineno: usize,
+) -> Result<crate::build_script::BuildScriptOutput> {
+    let tokens = split_quoted(args);
+    let Some(target) = tokens.first() else {
+        bail!("expected target_build_output(<target> ...) at line {lineno}");
+    };
+    let mut output = crate::build_script::BuildScriptOutput {
+        target: unquote(target).to_string(),
+        ..crate::build_script::BuildScriptOutput::default()
+    };
+    let mut index = 1;
+    while index < tokens.len() {
+        match tokens[index].as_str() {
+            "OUT_DIR" => {
+                index += 1;
+                let Some(value) = tokens.get(index) else {
+                    bail!("OUT_DIR requires a path at line {lineno}");
+                };
+                output.out_dir = unquote(value).to_string();
+            }
+            "ENV" => {
+                if index + 2 >= tokens.len() {
+                    bail!("ENV requires a name and value at line {lineno}");
+                }
+                output.env.push((
+                    unquote(&tokens[index + 1]).to_string(),
+                    unquote(&tokens[index + 2]).to_string(),
+                ));
+                index += 2;
+            }
+            "CFG" => {
+                index += 1;
+                let Some(value) = tokens.get(index) else {
+                    bail!("CFG requires a value at line {lineno}");
+                };
+                output.cfgs.push(unquote(value).to_string());
+            }
+            "LINK_ARG" => {
+                index += 1;
+                let Some(value) = tokens.get(index) else {
+                    bail!("LINK_ARG requires a value at line {lineno}");
+                };
+                output.link_args.push(unquote(value).to_string());
+            }
+            "LINK_LIB" => {
+                index += 1;
+                let Some(value) = tokens.get(index) else {
+                    bail!("LINK_LIB requires a value at line {lineno}");
+                };
+                output.link_libs.push(unquote(value).to_string());
+            }
+            "LINK_SEARCH" => {
+                index += 1;
+                let Some(value) = tokens.get(index) else {
+                    bail!("LINK_SEARCH requires a path at line {lineno}");
+                };
+                output.link_search.push(unquote(value).to_string());
+            }
+            other => bail!("unknown target_build_output field '{other}' at line {lineno}"),
+        }
+        index += 1;
+    }
+    Ok(output)
 }
 
 fn parse_find_system_library(args: &str, lineno: usize) -> Result<SystemLibrary> {
@@ -1727,6 +2210,63 @@ target_link_crates(app PRIVATE nonexistent)
 ";
         let makefile = parse(content).unwrap();
         assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_fetch_git_with_reference() {
+        let content = "\
+fetch_git(serde URL \"https://github.com/serde-rs/serde.git\" TAG v1.0.0)
+fetch_git(other URL \"https://example.com/other.git\" BRANCH main)
+fetch_git(pinned URL \"https://example.com/pinned.git\" REV abc123)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.fetch_gits.len(), 3);
+        assert_eq!(makefile.fetch_gits[0].name, "serde");
+        assert_eq!(
+            makefile.fetch_gits[0].url,
+            "https://github.com/serde-rs/serde.git"
+        );
+        assert_eq!(
+            makefile.fetch_gits[0].reference,
+            Some(FetchReference::Tag("v1.0.0".into()))
+        );
+        assert_eq!(
+            makefile.fetch_gits[1].reference,
+            Some(FetchReference::Branch("main".into()))
+        );
+        assert_eq!(
+            makefile.fetch_gits[2].reference,
+            Some(FetchReference::Rev("abc123".into()))
+        );
+    }
+
+    #[test]
+    fn parse_fetch_url_with_sha256() {
+        let content =
+            "fetch_url(demo URL \"https://example.com/demo.tar.gz\" SHA256 \"ABCDEF\")\n";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.fetch_urls.len(), 1);
+        assert_eq!(makefile.fetch_urls[0].name, "demo");
+        assert_eq!(makefile.fetch_urls[0].sha256.as_deref(), Some("abcdef"));
+    }
+
+    #[test]
+    fn parse_fetch_local_and_alias() {
+        let content = "\
+fetch_local(local_crate PATH \"../local_crate\")
+add_local_crate(other PATH '/tmp/other')
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.fetch_locals.len(), 2);
+        assert_eq!(makefile.fetch_locals[0].path, "../local_crate");
+        assert_eq!(makefile.fetch_locals[1].path, "/tmp/other");
+    }
+
+    #[test]
+    fn parse_fetch_git_rejects_two_references() {
+        let content =
+            "fetch_git(demo URL \"https://example.com/demo.git\" TAG v1 BRANCH main)\n";
+        assert!(parse(content).is_err());
     }
 
     #[test]

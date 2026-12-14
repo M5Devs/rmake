@@ -10,6 +10,7 @@ mod generator;
 mod graph;
 mod hash;
 mod json;
+mod lockfile;
 mod parser;
 mod preflight;
 mod profiler;

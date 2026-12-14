@@ -36,6 +36,7 @@ struct PreflightContext<'a> {
     name_to_idx: &'a HashMap<&'a str, usize>,
     link_deps: &'a HashMap<String, Vec<String>>,
     host_set: &'a HashSet<String>,
+    target_set: &'a HashSet<String>,
     rmakefile: &'a parser::RMakefile,
     edition: &'a str,
     profile_flags: &'a str,
@@ -137,12 +138,14 @@ pub fn preflight(
     }
 
     let host_set = generator::collect_host_deps(rmakefile, &link_deps);
+    let target_set = generator::collect_target_deps(rmakefile, &link_deps, &host_set);
     let layers = plan_layers(targets.len(), &link_deps, &name_to_idx)?;
     let context = PreflightContext {
         targets: &targets,
         name_to_idx: &name_to_idx,
         link_deps: &link_deps,
         host_set: &host_set,
+        target_set: &target_set,
         rmakefile,
         edition,
         profile_flags,
@@ -242,77 +245,7 @@ fn check_layer(context: &PreflightContext<'_>, layer: &[usize]) -> Result<()> {
     })
 }
 
-/// Build the rustc invocation for one target and run it.
-fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
-    let (name, kind, sources, crate_type) = &context.targets[idx];
-    let deps = context.link_deps.get(name).cloned().unwrap_or_default();
-    let mut extern_args: Vec<String> = Vec::new();
-    for dep in &deps {
-        // Resolve --extern for declared targets (metadata path) or external
-        // crates (rlib path from extern_libs).
-        if let Some(&dep_idx) = context.name_to_idx.get(dep.as_str()) {
-            let dep_kind = context.targets[dep_idx].1;
-            let dep_crate_type = context.targets[dep_idx].3.as_str();
-            let dep_is_host =
-                context.host_set.contains(dep.as_str()) || dep_crate_type == "proc-macro";
-            let dep_path = if dep_is_host {
-                host_artifact_path(context.tmp_dir, dep, dep_kind, dep_crate_type)
-            } else {
-                metadata_path(context.tmp_dir, dep, dep_kind)
-            };
-            extern_args.push(format!("{}={}", dep, dep_path.display()));
-        } else if context.extern_libs.iter().any(|(n, _)| n == dep) {
-            extern_args.push(dep.clone());
-        }
-    }
-    // Add --extern flags for all external libs (even if not in deps, the
-    // target source may import them directly).
-    for (crate_name, _) in context.extern_libs {
-        if !extern_args.iter().any(|arg| arg == crate_name) {
-            extern_args.push(crate_name.clone());
-        }
-    }
-    let compile_options = context
-        .rmakefile
-        .compile_options
-        .iter()
-        .find(|options| options.target == name.as_str())
-        .map(|options| options.flags.as_slice())
-        .unwrap_or(&[]);
-    let target_linker = context
-        .rmakefile
-        .target_linkers
-        .iter()
-        .find(|linker| linker.target == name.as_str())
-        .map(|linker| linker.linker.as_str())
-        .or(context.linker);
-
-    // Host targets are checked with the native toolchain; everything else
-    // follows the requested cross-compilation target.
-    let target = target_for_check(context.target, name, context.host_set);
-    let is_host = context.host_set.contains(name.as_str()) || crate_type == "proc-macro";
-
-    let build_script = crate::build_script::output_for(context.rmakefile, name);
-    run_metadata_check(
-        context.edition,
-        context.profile_flags,
-        sources,
-        *kind,
-        name,
-        crate_type,
-        &extern_args,
-        compile_options,
-        target_linker,
-        target,
-        is_host,
-        context.tmp_dir,
-        context.extra_lib_dirs,
-        build_script,
-    )
-}
-
-/// Host targets are checked with the native toolchain; everything else follows
-/// the requested cross-compilation target.
+#[cfg(test)]
 fn target_for_check<'a>(
     target: Option<&'a str>,
     name: &str,
@@ -323,6 +256,134 @@ fn target_for_check<'a>(
     } else {
         target
     }
+}
+
+/// Build the rustc invocation for one target and run it.
+fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
+    let (name, kind, sources, crate_type) = &context.targets[idx];
+    // Host-only targets are checked with the native toolchain. Crates used by
+    // both a proc-macro and the final target are compiled twice: metadata for
+    // the target and a real artifact for the host.
+    let host_only = crate_type == "proc-macro"
+        || (context.host_set.contains(name.as_str())
+            && !context.target_set.contains(name.as_str()));
+    let dual = !host_only
+        && context.host_set.contains(name.as_str())
+        && context.target_set.contains(name.as_str());
+
+    let compile_options: Vec<String> = context
+        .rmakefile
+        .compile_options
+        .iter()
+        .filter(|options| options.target == name.as_str())
+        .flat_map(|options| options.flags.iter().cloned())
+        .collect();
+    let target_linker = context
+        .rmakefile
+        .target_linkers
+        .iter()
+        .find(|linker| linker.target == name.as_str())
+        .map(|linker| linker.linker.as_str())
+        .or(context.linker);
+    let build_script = crate::build_script::output_for(context.rmakefile, name);
+    let edition = context
+        .rmakefile
+        .target_editions
+        .iter()
+        .find(|configured| configured.target == *name)
+        .map(|configured| configured.edition.as_str())
+        .unwrap_or(context.edition);
+    let crate_name = generator::internal_crate_name(context.rmakefile, name);
+    let features: Vec<String> = context
+        .rmakefile
+        .target_features
+        .iter()
+        .find(|configured| configured.target == *name)
+        .map(|configured| configured.features.clone())
+        .unwrap_or_default();
+
+    let envs: Vec<(String, String)> = context
+        .rmakefile
+        .target_envs
+        .iter()
+        .filter(|configured| configured.target == *name)
+        .map(|configured| (configured.name.clone(), configured.value.clone()))
+        .collect();
+    for host_mode in [false, true] {
+        if (host_mode && !(host_only || dual)) || (!host_mode && host_only) {
+            continue;
+        }
+        let extern_args = extern_args_for(context, name, host_mode);
+        let target = if host_mode { None } else { context.target };
+        run_metadata_check(
+            edition,
+            context.profile_flags,
+            sources,
+            *kind,
+            &crate_name,
+            crate_type,
+            &extern_args,
+            &compile_options,
+            target_linker,
+            target,
+            host_mode,
+            context.tmp_dir,
+            context.extra_lib_dirs,
+            build_script,
+            &features,
+            &envs,
+        )?;
+    }
+    Ok(())
+}
+
+/// Build the `--extern` arguments for a target, selecting host artifacts for
+/// host builds and metadata for target builds.
+fn extern_args_for(context: &PreflightContext<'_>, name: &str, host_mode: bool) -> Vec<String> {
+    let deps = context.link_deps.get(name).cloned().unwrap_or_default();
+    let mut extern_args: Vec<String> = Vec::new();
+    for dep in &deps {
+        let alias = context
+            .rmakefile
+            .extern_aliases
+            .iter()
+            .find(|configured| configured.target == name && configured.dependency == *dep)
+            .map(|configured| configured.alias.as_str())
+            .or_else(|| {
+                context
+                    .rmakefile
+                    .target_crate_names
+                    .iter()
+                    .find(|configured| configured.target == *dep)
+                    .map(|configured| configured.crate_name.as_str())
+            })
+            .unwrap_or(dep);
+        if let Some(&dep_idx) = context.name_to_idx.get(dep.as_str()) {
+            let dep_kind = context.targets[dep_idx].1;
+            let dep_crate_type = context.targets[dep_idx].3.as_str();
+            let dep_is_host = host_mode
+                || dep_crate_type == "proc-macro"
+                || (context.host_set.contains(dep.as_str())
+                    && !context.target_set.contains(dep.as_str()));
+            let dep_internal = generator::internal_crate_name(context.rmakefile, dep);
+            let dep_path = if dep_is_host {
+                host_artifact_path(context.tmp_dir, &dep_internal, dep_kind, dep_crate_type)
+            } else {
+                metadata_path(context.tmp_dir, &dep_internal, dep_kind)
+            };
+            extern_args.push(format!("{}={}", alias, dep_path.display()));
+        } else if context.extern_libs.iter().any(|(n, _)| n == dep) {
+            extern_args.push(alias.to_string());
+        }
+    }
+    // Add --extern flags for all external libs, since the source may import
+    // them directly even without a declared link.
+    for (crate_name, _) in context.extern_libs {
+        if !extern_args.iter().any(|arg| arg == crate_name) {
+            extern_args.push(crate_name.clone());
+        }
+    }
+    extern_args
 }
 
 /// Filesystem path where a target's metadata is emitted during preflight.
@@ -366,6 +427,8 @@ fn run_metadata_check(
     out_dir: &Path,
     extra_lib_dirs: &[PathBuf],
     build_script: Option<&crate::build_script::BuildScriptOutput>,
+    features: &[String],
+    envs: &[(String, String)],
 ) -> Result<()> {
     for source in sources {
         if !Path::new(source).exists() {
@@ -393,6 +456,9 @@ fn run_metadata_check(
         .arg("--out-dir")
         .arg(out_dir);
     command.arg("--crate-name").arg(crate_name);
+    for feature in features {
+        command.arg("--cfg").arg(format!("feature=\"{feature}\""));
+    }
     if matches!(kind, TargetKind::Library) {
         command.arg("--crate-type").arg(crate_type);
         if crate_type == "proc-macro" {
@@ -404,6 +470,9 @@ fn run_metadata_check(
     }
     if let Some(linker_name) = linker {
         command.arg("-C").arg(format!("linker={linker_name}"));
+    }
+    for (name, value) in envs {
+        command.env(name, value);
     }
     for arg in extern_args {
         command.arg("--extern").arg(arg);
@@ -427,6 +496,9 @@ fn run_metadata_check(
         }
         for lib in &build_script.link_libs {
             command.arg("-l").arg(lib);
+        }
+        for arg in &build_script.link_args {
+            command.arg("-C").arg(format!("link-arg={arg}"));
         }
     }
     for source in sources {
@@ -488,6 +560,7 @@ mod tests {
             subdirectories: vec![],
             build_scripts: vec![],
             build_script_outputs: vec![],
+            ..parser::RMakefile::default()
         }
     }
 

@@ -21,6 +21,8 @@ pub struct BuildScriptOutput {
     pub link_libs: Vec<String>,
     /// Values from `cargo:rustc-link-search=...`, e.g. `native=/usr/lib`.
     pub link_search: Vec<String>,
+    /// Values from `cargo:rustc-link-arg=...`.
+    pub link_args: Vec<String>,
     /// Values from `cargo:rustc-cfg=...`.
     pub cfgs: Vec<String>,
     /// Values from `cargo:rustc-env=VAR=VALUE`.
@@ -39,7 +41,11 @@ impl BuildScriptOutput {
         let mut flags = Vec::new();
         for cfg in &self.cfgs {
             flags.push("--cfg".to_string());
-            flags.push(cfg.clone());
+            flags.push(if cfg.contains('=') {
+                format!("'{}'", cfg.replace('\'', "'\\''"))
+            } else {
+                cfg.clone()
+            });
         }
         for search in &self.link_search {
             flags.push("-L".to_string());
@@ -48,6 +54,9 @@ impl BuildScriptOutput {
         for lib in &self.link_libs {
             flags.push("-l".to_string());
             flags.push(lib.clone());
+        }
+        for arg in &self.link_args {
+            flags.push(format!("-C link-arg={arg}"));
         }
         flags
     }
@@ -69,17 +78,31 @@ pub fn execute_all_in(
     release: bool,
     target: Option<&str>,
 ) -> Result<()> {
-    if rmakefile.build_scripts.is_empty() {
-        rmakefile.build_script_outputs.clear();
-        return Ok(());
-    }
-
     let host = host_triple()?;
     let target_triple = target.unwrap_or(&host).to_string();
-    let features = active_features();
-    let mut outputs = Vec::new();
+    let script_targets: std::collections::HashSet<&str> = rmakefile
+        .build_scripts
+        .iter()
+        .map(|script| script.target.as_str())
+        .collect();
+    // Precomputed outputs emitted by the converter (for crates whose build
+    // scripts were already run by Cargo) must survive a native build script
+    // pass for other targets.
+    let mut outputs: Vec<BuildScriptOutput> = rmakefile
+        .build_script_outputs
+        .drain(..)
+        .filter(|output| !script_targets.contains(output.target.as_str()))
+        .collect();
     for script in &rmakefile.build_scripts {
-        outputs.push(run_one(script, root, release, &target_triple, &host, &features)?);
+        let features = target_features(rmakefile, &script.target);
+        outputs.push(run_one(
+            script,
+            root,
+            release,
+            &target_triple,
+            &host,
+            &features,
+        )?);
     }
     rmakefile.build_script_outputs = outputs;
     Ok(())
@@ -256,6 +279,9 @@ fn parse_cargo_directive(
             push_unique(&mut output.link_search, value);
         }
         "rustc-cfg" if !value.is_empty() => push_unique(&mut output.cfgs, value.to_string()),
+        "rustc-link-arg" if !value.is_empty() => {
+            push_unique(&mut output.link_args, value.to_string())
+        }
         "rustc-env" => {
             let Some((name, value)) = value.split_once('=') else {
                 bail!("malformed cargo:rustc-env directive: {line}");
@@ -318,6 +344,22 @@ fn list_files(directory: &Path) -> Vec<String> {
     }
     files.sort();
     files
+}
+
+fn target_features(rmakefile: &RMakefile, target: &str) -> Vec<String> {
+    let mut features = active_features();
+    if let Some(configured) = rmakefile
+        .target_features
+        .iter()
+        .find(|configured| configured.target == target)
+    {
+        for feature in &configured.features {
+            if !features.iter().any(|existing| existing == feature) {
+                features.push(feature.clone());
+            }
+        }
+    }
+    features
 }
 
 fn active_features() -> Vec<String> {

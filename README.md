@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.5.0" src="https://img.shields.io/badge/version-0.5.0-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.7.0" src="https://img.shields.io/badge/version-0.7.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -235,8 +235,9 @@ by a file you can read in one sitting.
 - A Rust toolchain with `rustc` (edition 2021 or newer). Cargo is **not** required.
 - [Ninja](https://ninja-build.org/) on `PATH`.
 - Optional: `gcc`, `g++`, and `ar` for C/C++ targets.
-- Optional: `curl` and `tar` for `fetch_crate` (both are standard on macOS,
-  Linux, and modern Windows).
+- Optional: `curl`, `tar`, and `unzip` for `fetch_crate`, `fetch_url`, and
+  `fetch_git` (standard on macOS, Linux, and modern Windows).
+- Optional: `git` for `fetch_git`.
 
 ```bash
 # macOS
@@ -412,6 +413,31 @@ target_link_crates(demo PRIVATE itoa)
 `1.0`, `^1.2`). Requirements are resolved against crates.io and cached, so
 `rmake from-cargo` output builds without manual pinning.
 
+### Decentralized dependencies
+
+Dependencies do not have to come from crates.io. `fetch_git`, `fetch_url`, and
+`fetch_local` register a crate from any source; the fetched name is then used by
+`target_link_crates`.
+
+```rmake
+# Git tag, branch, or exact revision
+fetch_git(itoa URL "https://github.com/dtolnay/itoa.git" TAG 1.0.15)
+fetch_git(ryu URL "https://github.com/dtolnay/ryu.git" BRANCH master)
+fetch_git(log URL "https://github.com/rust-lang/log.git" REV 0f9c9c0)
+
+# Tarball or zip, optionally pinned by SHA-256
+fetch_url(demo URL "https://example.com/demo-0.1.0.tar.gz" SHA256 "abc123...")
+
+# Path on this machine (no network, no copy)
+fetch_local(shared PATH "../shared")
+```
+
+Fetched sources live under the RMake cache and are reused across builds. Git
+clones are shallow; `REV` fetches only the requested commit. `fetch_url`
+accepts `.tar.gz`, `.tgz`, `.tar`, `.zip`, and `.crate` archives and extracts
+them into the cache. `fetch_local` reads a directory containing `Cargo.toml`,
+`RMakefile`, or `src/lib.rs` and does not modify it.
+
 ### Migrate an existing Cargo project
 
 ```bash
@@ -458,6 +484,19 @@ Cache keys are resolved in two phases: a stored mtime+size fingerprint is checke
 first, and only when it misses does RMake read and hash source contents. Each
 `meta` file records `source=`, `mtime_ns=`, `size=`, and `hash=` lines; artifacts
 live under `libs/`.
+
+### Compiler tuning
+
+Release builds use `-C opt-level=3 -C debuginfo=0 -C embed-bitcode=no`.
+WASM release builds also use `-C panic=abort`. Dependency crates compile with
+one LLVM codegen unit each, because Ninja already runs several `rustc`
+processes in parallel; the final executable, test, or `cdylib` uses 16 codegen
+units so LLVM can parallelize inside that crate.
+
+Override the codegen-unit count for every crate with
+`RMAKE_CODEGEN_UNITS=<n>`. Set `RMAKE_PANIC_ABORT=0` to keep unwinding in a
+release build. Cache entries include the codegen-unit and panic settings, so
+changing either one invalidates reused `.rlib` artifacts.
 
 ---
 
@@ -518,8 +557,9 @@ rmake init --template wasm my-app
 
 | Command | What it does |
 |---|---|
-| `rmake build` | Parse, pre-flight, generate `build.ninja`, and run Ninja. |
+| `rmake build` | Parse, generate `build.ninja`, and run Ninja (preflight off by default). |
 | `rmake build --release` | Build with release flags. |
+| `rmake build --preflight` | Run the full preflight pass before Ninja. |
 | `rmake build --target <triple>` | Cross-compile, e.g. `wasm32-unknown-unknown`. |
 | `rmake build --linker <name>` | Use `mold`, `lld`, or another linker. |
 | `rmake build -f <file>` | Use a specific build file (default: auto-discovered). |
@@ -555,6 +595,9 @@ rmake init --template wasm my-app
 | `target_link_system_libraries(<target> PRIVATE <libs...>)` | Link system libraries such as `m` or `pthread`. |
 | `set_target_linker(<target> <linker>)` | Select a linker for one target. |
 | `fetch_crate(<name> VERSION <version>)` | Download and compile a crates.io dependency. |
+| `fetch_git(<name> URL <url> [TAG\|BRANCH\|REV <ref>])` | Clone a git dependency into the cache. |
+| `fetch_url(<name> URL <url> [SHA256 <hash>])` | Download and extract a tar/zip dependency. |
+| `fetch_local(<name> PATH <path>)` | Register a crate from a local directory. |
 | `target_build_script(<target> SOURCES <file>)` | Compile and run a Cargo-style `build.rs` for one target. |
 | `add_subdirectory(<dir>)` | Merge a child build file into the global DAG. |
 | `find_system_library(<NAME> NAMES <names...> [PKG_CONFIG <pkg>] [HEADERS <headers...>] [REQUIRED])` | Discover a system library with pkg-config or standard paths. |

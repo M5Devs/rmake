@@ -157,6 +157,7 @@ mod tests {
             subdirectories: vec![],
             build_scripts: vec![],
             build_script_outputs: vec![],
+            ..RMakefile::default()
         }
     }
 
