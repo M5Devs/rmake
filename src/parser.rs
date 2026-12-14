@@ -11,6 +11,17 @@ pub struct Project {
     pub edition: String,
 }
 
+/// A single `target_build_script(<target> SOURCES <file>)` declaration.
+///
+/// The script is compiled for the host platform and executed before the
+/// target's Rust sources are compiled. Its Cargo-style directives are applied
+/// to that target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildScript {
+    pub target: String,
+    pub source: String,
+}
+
 /// A single `add_rust_executable(<name> SOURCES <files...>)` target.
 #[derive(Debug, Clone)]
 pub struct RustExecutable {
@@ -151,6 +162,8 @@ pub struct RMakefile {
     pub system_libs: Vec<SystemLibraries>,
     pub system_libraries: Vec<SystemLibrary>,
     pub subdirectories: Vec<String>,
+    pub build_scripts: Vec<BuildScript>,
+    pub build_script_outputs: Vec<crate::build_script::BuildScriptOutput>,
 }
 
 /// Parse the full contents of an RMakefile into an [`RMakefile`].
@@ -170,6 +183,7 @@ pub struct RMakefile {
 /// - `target_include_directories(<target> PRIVATE <dirs...>)`
 /// - `target_link_system_libraries(<target> PRIVATE <libs...>)`
 /// - `add_subdirectory(<dir>)`
+/// - `target_build_script(<target> SOURCES <file>)`
 /// - `find_system_library(<NAME> NAMES <names...> [PKG_CONFIG <pkg>] [HEADERS <headers...>] [REQUIRED])`
 ///
 /// Note: cross-reference validation (e.g. ensuring `target_link_crates`
@@ -246,6 +260,11 @@ pub fn parse(content: &str) -> Result<RMakefile> {
                 makefile
                     .subdirectories
                     .push(parse_subdirectory(args, lineno + 1)?);
+            }
+            "target_build_script" => {
+                makefile
+                    .build_scripts
+                    .push(parse_target_build_script(args, lineno + 1)?);
             }
             "find_system_library" => {
                 makefile
@@ -382,6 +401,9 @@ fn prefix_paths(makefile: &mut RMakefile, prefix: &Path) {
             .map(|directory| join_prefix(prefix, directory))
             .collect();
     }
+    for build_script in &mut makefile.build_scripts {
+        build_script.source = join_prefix(prefix, &build_script.source);
+    }
 }
 
 fn join_prefix(prefix: &Path, path: &str) -> String {
@@ -435,6 +457,7 @@ fn merge_makefile(root: &mut RMakefile, child: RMakefile) -> Result<()> {
     root.system_libs.extend(child.system_libs);
     root.system_libraries.extend(child.system_libraries);
     root.subdirectories.extend(child.subdirectories);
+    root.build_scripts.extend(child.build_scripts);
     Ok(())
 }
 
@@ -506,6 +529,12 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
         Some(crate::toml::Value::Integer(edition)) => edition.to_string(),
         _ => "2021".to_string(),
     };
+    let project_build = project.and_then(|project| {
+        project
+            .get("build")
+            .and_then(crate::toml::Value::as_str)
+            .map(str::to_string)
+    });
 
     let mut makefile = RMakefile {
         project: project.map(|_| Project {
@@ -533,6 +562,13 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                 .unwrap_or_else(|| project_name.replace('-', "_"));
             let sources = sources_from(table.get("sources"))
                 .unwrap_or_else(|| vec!["src/main.rs".to_string()]);
+            let build_script = build_script_source(table, project_build.as_deref());
+            if let Some(source) = build_script {
+                makefile.build_scripts.push(BuildScript {
+                    target: name.clone(),
+                    source,
+                });
+            }
             makefile.executables.push(RustExecutable { name, sources });
         }
     }
@@ -555,6 +591,13 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                 .and_then(crate::toml::Value::as_str)
                 .unwrap_or("rlib")
                 .to_string();
+            let build_script = build_script_source(table, project_build.as_deref());
+            if let Some(source) = build_script {
+                makefile.build_scripts.push(BuildScript {
+                    target: name.clone(),
+                    source,
+                });
+            }
             makefile.libraries.push(RustLibrary {
                 name,
                 sources,
@@ -575,6 +618,13 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                 .unwrap_or_else(|| format!("{}_test", project_name.replace('-', "_")));
             let sources = sources_from(table.get("sources"))
                 .unwrap_or_else(|| vec![format!("tests/{name}.rs")]);
+            let build_script = build_script_source(table, project_build.as_deref());
+            if let Some(source) = build_script {
+                makefile.build_scripts.push(BuildScript {
+                    target: name.clone(),
+                    source,
+                });
+            }
             makefile.tests.push(RustTest { name, sources });
         }
     }
@@ -643,6 +693,18 @@ fn sources_from(value: Option<&crate::toml::Value>) -> Option<Vec<String>> {
         }
         _ => None,
     }
+}
+
+fn build_script_source(
+    table: &crate::toml::Table,
+    project_build: Option<&str>,
+) -> Option<String> {
+    table
+        .get("build")
+        .and_then(crate::toml::Value::as_str)
+        .filter(|source| !source.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| project_build.map(str::to_string))
 }
 
 fn dependency_version(name: &str, value: &crate::toml::Value) -> Result<String> {
@@ -950,6 +1012,23 @@ fn parse_subdirectory(args: &str, lineno: usize) -> Result<String> {
         bail!("expected add_subdirectory(<dir>) at line {lineno}");
     }
     Ok(directory.to_string())
+}
+
+/// Parse the arguments of a `target_build_script(...)` directive.
+fn parse_target_build_script(args: &str, lineno: usize) -> Result<BuildScript> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() != 3 || tokens[1] != "SOURCES" {
+        bail!("expected '<target> SOURCES <file>' at line {lineno}");
+    }
+    let target = unquote(tokens[0]);
+    let source = unquote(tokens[2]);
+    if target.is_empty() || source.is_empty() {
+        bail!("target_build_script requires a target and source at line {lineno}");
+    }
+    Ok(BuildScript {
+        target: target.to_string(),
+        source: source.to_string(),
+    })
 }
 
 fn parse_find_system_library(args: &str, lineno: usize) -> Result<SystemLibrary> {
@@ -1292,6 +1371,21 @@ pub fn validate_references(makefile: &RMakefile, extra_targets: &[&str]) -> Resu
             bail!(
                 "target_link_system_libraries references unknown target '{}'",
                 sys.target
+            );
+        }
+    }
+    let mut build_targets: HashSet<&str> = HashSet::new();
+    for build_script in &makefile.build_scripts {
+        if !targets.contains(build_script.target.as_str()) {
+            bail!(
+                "target_build_script references unknown target '{}'",
+                build_script.target
+            );
+        }
+        if !build_targets.insert(build_script.target.as_str()) {
+            bail!(
+                "duplicate target_build_script declaration for target '{}'",
+                build_script.target
             );
         }
     }
@@ -1743,6 +1837,67 @@ target_link_crates(demo PRIVATE c_math)
         assert_eq!(makefile.c_libraries.len(), 1);
         assert_eq!(makefile.links[0].dependencies, vec!["c_math"]);
         assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_target_build_script() {
+        let content = "\
+add_rust_library(demo SOURCES src/lib.rs)
+target_build_script(demo SOURCES build.rs)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.build_scripts.len(), 1);
+        assert_eq!(
+            makefile.build_scripts[0],
+            BuildScript {
+                target: "demo".into(),
+                source: "build.rs".into(),
+            }
+        );
+        assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_target_build_script_rejects_unknown_target() {
+        let makefile = parse("target_build_script(missing SOURCES build.rs)\n").unwrap();
+        let error = validate_references(&makefile, &[]).unwrap_err();
+        assert!(error.to_string().contains("unknown target 'missing'"));
+    }
+
+    #[test]
+    fn parse_target_build_script_rejects_duplicates() {
+        let content = "\
+add_rust_executable(demo SOURCES src/main.rs)
+target_build_script(demo SOURCES build.rs)
+target_build_script(demo SOURCES other.rs)
+";
+        let makefile = parse(content).unwrap();
+        let error = validate_references(&makefile, &[]).unwrap_err();
+        assert!(error.to_string().contains("duplicate target_build_script"));
+    }
+
+    #[test]
+    fn parse_toml_manifest_build_script_on_project_and_targets() {
+        let content = "\
+[project]
+name = \"demo\"
+build = \"build.rs\"
+
+[[bin]]
+name = \"app\"
+
+[[lib]]
+name = \"math\"
+build = \"lib_build.rs\"
+";
+        let makefile = parse_toml(content).unwrap();
+        assert_eq!(makefile.build_scripts.len(), 2);
+        assert!(makefile.build_scripts.iter().any(|script| {
+            script.target == "app" && script.source == "build.rs"
+        }));
+        assert!(makefile.build_scripts.iter().any(|script| {
+            script.target == "math" && script.source == "lib_build.rs"
+        }));
     }
 
     #[test]

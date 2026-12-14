@@ -35,6 +35,10 @@ pub struct CargoProject {
     pub has_bin: bool,
     /// Whether `src/lib.rs` exists.
     pub has_lib: bool,
+    /// Cargo package build script, if any.
+    pub build_script: Option<String>,
+    /// Whether `package.build = false` explicitly disabled build scripts.
+    pub build_script_disabled: bool,
     /// Compatible crates.io dependencies, sorted by crate name.
     pub dependencies: Vec<Dependency>,
     /// Dependencies that cannot be represented directly, with the reason.
@@ -81,6 +85,13 @@ pub fn parse_cargo_toml(content: &str) -> Result<CargoProject> {
         edition: edition_from(package_table.get("edition")),
         has_bin: false,
         has_lib: false,
+        build_script: package_table
+            .get("build")
+            .and_then(toml::Value::as_str)
+            .filter(|source| !source.trim().is_empty())
+            .map(str::to_string),
+        build_script_disabled: package_table.get("build").and_then(toml::Value::as_bool)
+            == Some(false),
         dependencies,
         skipped,
     })
@@ -88,6 +99,12 @@ pub fn parse_cargo_toml(content: &str) -> Result<CargoProject> {
 
 /// Read `Cargo.toml` from `dir`, detect targets, and render an RMakefile.
 pub fn convert_dir(dir: &Path) -> Result<String> {
+    convert_dir_with_options(dir, false)
+}
+
+/// Convert a Cargo project and optionally append declarative directives
+/// generated from its `build.rs`.
+pub fn convert_dir_with_options(dir: &Path, convert_build_rs: bool) -> Result<String> {
     let manifest = dir.join("Cargo.toml");
     let content = fs::read_to_string(&manifest)
         .with_context(|| format!("failed to read {}", manifest.display()))?;
@@ -97,7 +114,39 @@ pub fn convert_dir(dir: &Path) -> Result<String> {
     if !project.has_bin && !project.has_lib {
         bail!("no src/main.rs or src/lib.rs found in {}", dir.display());
     }
-    Ok(render(&project))
+    if project.build_script.is_none() && !project.build_script_disabled {
+        let default_build = dir.join("build.rs");
+        if default_build.is_file() {
+            project.build_script = Some("build.rs".to_string());
+        }
+    }
+
+    let mut converted = None;
+    if convert_build_rs {
+        if let Some(script) = project.build_script.clone() {
+            match convert_build_rs_file(&dir.join(&script), Some(&project.crate_name)) {
+                Ok(directives) => {
+                    converted = Some(directives);
+                    project.build_script = None;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "rmake: warning: could not convert {}: {error}",
+                        dir.join(script).display()
+                    );
+                }
+            }
+        } else {
+            eprintln!("rmake: no build.rs found to convert");
+        }
+    }
+
+    let mut output = render(&project);
+    if let Some(directives) = converted {
+        output.push('\n');
+        output.push_str(&directives);
+    }
+    Ok(output)
 }
 
 /// Render a project as an RMakefile.
@@ -159,6 +208,22 @@ pub fn render(project: &CargoProject) -> String {
             project.crate_name
         ));
     }
+    if let Some(build_script) = &project.build_script {
+        output.push_str("\n# Cargo build script migrated to native RMake execution.\n");
+        if project.has_lib {
+            output.push_str(&format!(
+                "target_build_script({library_name} SOURCES {})\n",
+                build_script.replace('\\', "/")
+            ));
+        }
+        if project.has_bin {
+            output.push_str(&format!(
+                "target_build_script({} SOURCES {})\n",
+                project.crate_name,
+                build_script.replace('\\', "/")
+            ));
+        }
+    }
 
     let dependency_names: Vec<&str> = project
         .dependencies
@@ -188,6 +253,282 @@ pub fn render(project: &CargoProject) -> String {
     }
 
     output
+}
+
+/// Convert a `build.rs` into declarative RMake directives.
+///
+/// The converter is intentionally a static pattern matcher: it recognizes the
+/// common `cc::Build` builder chain and `cargo:` `println!` directives without
+/// executing the build script.
+pub fn convert_build_rs_file(path: &Path, target: Option<&str>) -> Result<String> {
+    let source = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let source = strip_rust_comments(&source);
+
+    let mut c_sources = Vec::new();
+    c_sources.extend(call_string_arguments(&source, ".file"));
+    c_sources.extend(call_string_arguments(&source, ".files"));
+    let mut include_dirs = Vec::new();
+    include_dirs.extend(call_string_arguments(&source, ".include"));
+    include_dirs.extend(call_string_arguments(&source, ".includes"));
+    let library_names = call_string_arguments(&source, ".compile");
+    let library_name = library_names
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "build_script".to_string());
+
+    let mut link_libs = Vec::new();
+    let mut link_search = Vec::new();
+    for literal in string_literals(&source) {
+        let Some(directive) = literal
+            .strip_prefix("cargo::")
+            .or_else(|| literal.strip_prefix("cargo:"))
+        else {
+            continue;
+        };
+        if let Some(value) = directive.strip_prefix("rustc-link-lib=") {
+            push_unique(&mut link_libs, value.to_string());
+        } else if let Some(value) = directive.strip_prefix("rustc-link-search=") {
+            push_unique(&mut link_search, value.to_string());
+        }
+    }
+
+    dedup(&mut c_sources);
+    dedup(&mut include_dirs);
+    dedup(&mut link_libs);
+    dedup(&mut link_search);
+
+    if c_sources.is_empty() {
+        bail!(
+            "no .file(...) or .files([...]) C/C++ sources found in {}",
+            path.display()
+        );
+    }
+
+    let cpp = source.contains(".cpp(true)")
+        || c_sources.iter().any(|source| {
+            matches!(
+                Path::new(source)
+                    .extension()
+                    .and_then(|extension| extension.to_str()),
+                Some("cpp" | "cc" | "cxx" | "c++" | "hpp" | "hxx")
+            )
+        });
+    let directive = if cpp { "add_cpp_library" } else { "add_c_library" };
+    let target = target
+        .map(str::to_string)
+        .or_else(default_target_name)
+        .unwrap_or_else(|| "app".to_string());
+
+    let mut output = String::new();
+    output.push_str("# Generated from build.rs by rmake convert-build-rs.\n");
+    output.push_str(&format!(
+        "{directive}({library_name} SOURCES {})\n",
+        c_sources.join(" ")
+    ));
+    if !include_dirs.is_empty() {
+        output.push_str(&format!(
+            "target_include_directories({library_name} PRIVATE {})\n",
+            include_dirs.join(" ")
+        ));
+    }
+    output.push_str(&format!(
+        "target_link_crates({target} PRIVATE {library_name})\n"
+    ));
+    if !link_libs.is_empty() {
+        let names: Vec<String> = link_libs
+            .iter()
+            .map(|library| strip_link_kind(library).to_string())
+            .collect();
+        output.push_str(&format!(
+            "target_link_system_libraries({target} PRIVATE {})\n",
+            names.join(" ")
+        ));
+    }
+    if !link_search.is_empty() {
+        output.push_str("# cargo:rustc-link-search paths: ");
+        output.push_str(&link_search.join(", "));
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+/// Write generated directives to a new file, or append them to an existing
+/// RMakefile unless `force` is set.
+pub fn write_or_append(path: &Path, content: &str, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        let mut existing = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if !existing.ends_with('\n') {
+            existing.push('\n');
+        }
+        existing.push('\n');
+        existing.push_str(content);
+        fs::write(path, existing)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    } else {
+        fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn default_target_name() -> Option<String> {
+    let makefile = crate::parser::parse_file("RMakefile").ok()?;
+    makefile
+        .executables
+        .first()
+        .map(|target| target.name.clone())
+        .or_else(|| {
+            makefile
+                .libraries
+                .first()
+                .map(|target| target.name.clone())
+        })
+        .or_else(|| makefile.tests.first().map(|target| target.name.clone()))
+}
+
+fn strip_rust_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut output = String::with_capacity(source.len());
+    let mut index = 0;
+    let mut in_string = false;
+    while index < chars.len() {
+        let character = chars[index];
+        if in_string {
+            output.push(character);
+            if character == '\\' && index + 1 < chars.len() {
+                index += 1;
+                output.push(chars[index]);
+            } else if character == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if character == '"' {
+            in_string = true;
+            output.push('"');
+            index += 1;
+        } else if character == '/' && index + 1 < chars.len() && chars[index + 1] == '/' {
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+        } else if character == '/' && index + 1 < chars.len() && chars[index + 1] == '*' {
+            index += 2;
+            while index + 1 < chars.len()
+                && !(chars[index] == '*' && chars[index + 1] == '/')
+            {
+                index += 1;
+            }
+            index = (index + 2).min(chars.len());
+        } else {
+            output.push(character);
+            index += 1;
+        }
+    }
+    output
+}
+
+fn call_string_arguments(source: &str, call: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = source[search_from..].find(call) {
+        let call_end = search_from + offset + call.len();
+        if source[call_end..].starts_with('(') {
+            if let Some(end) = matching_paren(source, call_end) {
+                arguments.extend(string_literals(&source[call_end + 1..end]));
+                search_from = end + 1;
+                continue;
+            }
+        }
+        search_from = call_end;
+    }
+    arguments
+}
+
+fn matching_paren(source: &str, open: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let character = bytes[index];
+        if in_string {
+            if character == b'\\' {
+                index += 2;
+                continue;
+            }
+            if character == b'"' {
+                in_string = false;
+            }
+        } else if character == b'"' {
+            in_string = true;
+        } else if character == b'(' {
+            depth += 1;
+        } else if character == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn string_literals(source: &str) -> Vec<String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut literals = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '"' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let mut literal = String::new();
+        while index < chars.len() {
+            match chars[index] {
+                '\\' if index + 1 < chars.len() => {
+                    index += 1;
+                    match chars[index] {
+                        'n' => literal.push('\n'),
+                        't' => literal.push('\t'),
+                        'r' => literal.push('\r'),
+                        '\\' => literal.push('\\'),
+                        '"' => literal.push('"'),
+                        other => literal.push(other),
+                    }
+                }
+                '"' => {
+                    index += 1;
+                    break;
+                }
+                other => literal.push(other),
+            }
+            index += 1;
+        }
+        literals.push(literal);
+    }
+    literals
+}
+
+fn strip_link_kind(library: &str) -> &str {
+    library
+        .split_once('=')
+        .map(|(_, name)| name)
+        .unwrap_or(library)
+}
+
+fn dedup(values: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    values.retain(|value| seen.insert(value.clone()));
+}
+
+fn push_unique(values: &mut Vec<String>, value: String) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
 }
 
 /// Write the rendered RMakefile, refusing to clobber an existing file unless
@@ -501,6 +842,105 @@ serde-json = \"1.0\"
         assert_eq!(fs::read_to_string(&output).unwrap(), "existing\n");
         write_rmakefile(&output, "new\n", true).unwrap();
         assert_eq!(fs::read_to_string(&output).unwrap(), "new\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_package_build_script_and_build_rs_file() {
+        let dir = temp_project("build-script");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nbuild = \"custom_build.rs\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("custom_build.rs"), "fn main() {}\n").unwrap();
+        let output = convert_dir(&dir).unwrap();
+        assert!(output.contains("target_build_script(demo SOURCES custom_build.rs)\n"));
+        assert!(!output.contains("target_build_script(demo SOURCES build.rs)\n"));
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_project("default-build-script");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
+        let output = convert_dir(&dir).unwrap();
+        assert!(output.contains("target_build_script(demo SOURCES build.rs)\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_cargo_convert_flag_replaces_build_script() {
+        let dir = temp_project("from-cargo-convert");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nbuild = \"build.rs\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() { cc::Build::new().file(\"foo.c\").compile(\"foo\"); }\n",
+        )
+        .unwrap();
+        let output = convert_dir_with_options(&dir, true).unwrap();
+        assert!(output.contains("add_c_library(foo SOURCES foo.c)\n"));
+        assert!(!output.contains("target_build_script"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converts_cc_build_chain_to_declarative_directives() {
+        let dir = temp_project("cc-convert");
+        let build_rs = dir.join("build.rs");
+        fs::write(
+            &build_rs,
+            "fn main() {\n             cc::Build::new()\n                 .file(\"c_src/foo.c\")\n                 .include(\"include\")\n                 .compile(\"foo\");\n             println!(\"cargo:rustc-link-lib=static=bar\");\n             println!(\"cargo:rustc-link-search=native=/opt/bar/lib\");\n             }\n",
+        )
+        .unwrap();
+        let output = convert_build_rs_file(&build_rs, Some("demo")).unwrap();
+        assert!(output.contains("add_c_library(foo SOURCES c_src/foo.c)\n"));
+        assert!(output.contains("target_include_directories(foo PRIVATE include)\n"));
+        assert!(output.contains("target_link_crates(demo PRIVATE foo)\n"));
+        assert!(output.contains("target_link_system_libraries(demo PRIVATE bar)\n"));
+        assert!(output.contains("/opt/bar/lib"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_cpp_sources_and_files_arrays() {
+        let dir = temp_project("cpp-convert");
+        let build_rs = dir.join("build.rs");
+        fs::write(
+            &build_rs,
+            "fn main() {\n             cc::Build::new()\n                 .files([\"src/a.cpp\", \"src/b.cpp\"])\n                 .includes([\"include\", \"vendor/include\"])\n                 .compile(\"native\");\n             }\n",
+        )
+        .unwrap();
+        let output = convert_build_rs_file(&build_rs, Some("demo")).unwrap();
+        assert!(output.contains("add_cpp_library(native SOURCES src/a.cpp src/b.cpp)\n"));
+        assert!(output.contains(
+            "target_include_directories(native PRIVATE include vendor/include)\n"
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_rs_conversion_ignores_commented_patterns() {
+        let dir = temp_project("comment-convert");
+        let build_rs = dir.join("build.rs");
+        fs::write(
+            &build_rs,
+            "fn main() {\n             // .file(\"ignored.c\")\n             cc::Build::new().file(\"kept.c\").compile(\"kept\");\n             }\n",
+        )
+        .unwrap();
+        let output = convert_build_rs_file(&build_rs, Some("demo")).unwrap();
+        assert!(output.contains("kept.c"));
+        assert!(!output.contains("ignored.c"));
         let _ = fs::remove_dir_all(&dir);
     }
 

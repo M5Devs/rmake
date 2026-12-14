@@ -1,0 +1,4 @@
+project(build_script_demo EDITION 2021)
+
+add_rust_executable(build_script_demo SOURCES src/main.rs)
+target_build_script(build_script_demo SOURCES build.rs)

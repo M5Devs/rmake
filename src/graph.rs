@@ -155,6 +155,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         }
     }
 

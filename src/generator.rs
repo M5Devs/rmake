@@ -7,9 +7,9 @@ use crate::error::Result;
 use crate::parser::RMakefile;
 
 const RUSTC_RULE: &str =
-    "rule rustc\n  command = rustc $rustc_flags -o $out $in\n  description = RUSTC $out\n";
+    "rule rustc\n  command = env $rustc_env rustc $rustc_flags -o $out $in\n  description = RUSTC $out\n";
 
-const RUSTC_TEST_RULE: &str = "rule rustc_test\n  command = rustc --test $rustc_flags -o $out $in\n  description = TEST $out\n";
+const RUSTC_TEST_RULE: &str = "rule rustc_test\n  command = env $rustc_env rustc --test $rustc_flags -o $out $in\n  description = TEST $out\n";
 
 const CC_RULE: &str = "rule cc\n  command = gcc $cflags -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = CC $out\n";
 
@@ -278,15 +278,23 @@ pub fn generate(
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
+        let build_script = crate::build_script::output_for(rmakefile, &library.name);
+        if let Some(build_script) = build_script {
+            flags.extend(build_script.rustc_flags());
+        }
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
-            "build {}: rustc {}{}",
+            "build {}: rustc {}{}{}",
             library_output_for(library, target, &host_outputs),
             library.sources.join(" "),
+            build_script_implicit(build_script),
             order_only
         )?;
         writeln!(out, "  rustc_flags = {}", flags_str)?;
+        if let Some(build_script) = build_script {
+            writeln!(out, "  rustc_env = {}", build_script_env(build_script))?;
+        }
         out.push('\n');
     }
 
@@ -331,15 +339,23 @@ pub fn generate(
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
+        let build_script = crate::build_script::output_for(rmakefile, &executable.name);
+        if let Some(build_script) = build_script {
+            flags.extend(build_script.rustc_flags());
+        }
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
-            "build {}: rustc {}{}",
+            "build {}: rustc {}{}{}",
             executable.name,
             executable.sources.join(" "),
+            build_script_implicit(build_script),
             order_only
         )?;
         writeln!(out, "  rustc_flags = {}", flags_str)?;
+        if let Some(build_script) = build_script {
+            writeln!(out, "  rustc_env = {}", build_script_env(build_script))?;
+        }
         out.push('\n');
     }
 
@@ -382,15 +398,23 @@ pub fn generate(
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
+        let build_script = crate::build_script::output_for(rmakefile, &test.name);
+        if let Some(build_script) = build_script {
+            flags.extend(build_script.rustc_flags());
+        }
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
-            "build {}: rustc_test {}{}",
+            "build {}: rustc_test {}{}{}",
             test.name,
             test.sources.join(" "),
+            build_script_implicit(build_script),
             order_only
         )?;
         writeln!(out, "  rustc_flags = {}", flags_str)?;
+        if let Some(build_script) = build_script {
+            writeln!(out, "  rustc_env = {}", build_script_env(build_script))?;
+        }
         out.push('\n');
     }
 
@@ -731,6 +755,37 @@ fn extern_flags(deps: &[&str], library_outputs: &HashMap<String, String>) -> Str
         .join(" ")
 }
 
+/// Implicit Ninja inputs contributed by a build script: the script itself,
+/// files it asks us to watch, and code generated into `OUT_DIR`.
+fn build_script_implicit(build_script: Option<&crate::build_script::BuildScriptOutput>) -> String {
+    let Some(build_script) = build_script else {
+        return String::new();
+    };
+    let mut inputs = vec![build_script.source.clone()];
+    inputs.extend(build_script.rerun_if_changed.iter().cloned());
+    inputs.extend(build_script.generated_files.iter().cloned());
+    inputs.sort();
+    inputs.dedup();
+    if inputs.is_empty() {
+        String::new()
+    } else {
+        format!(" | {}", inputs.join(" "))
+    }
+}
+
+/// Environment assignments for a target's rustc invocation.
+fn build_script_env(build_script: &crate::build_script::BuildScriptOutput) -> String {
+    let mut assignments = vec![format!("OUT_DIR={}", shell_quote(&build_script.out_dir))];
+    for (name, value) in &build_script.env {
+        assignments.push(format!("{name}={}", shell_quote(value)));
+    }
+    assignments.join(" ")
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// Order-only ninja dependencies so a target rebuilds when a library changes
 /// and ninja builds libraries before dependents, without passing the rlib as a
 /// rustc source input.
@@ -802,6 +857,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         }
     }
 
@@ -858,6 +915,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule cc"));
@@ -893,6 +952,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("build c_src/math_utils.o: cc c_src/math_utils.c"));
@@ -922,6 +983,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule cxx"));
@@ -959,6 +1022,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         // The executable depends on the C archive (order-only).
@@ -993,6 +1058,8 @@ mod tests {
             }],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("-lm"));
@@ -1029,6 +1096,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
@@ -1067,12 +1136,37 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule rustc_test"));
-        assert!(ninja.contains("command = rustc --test $rustc_flags -o $out $in"));
+        assert!(ninja.contains("command = env $rustc_env rustc --test $rustc_flags -o $out $in"));
         assert!(ninja.contains("build math_tests: rustc_test tests/math.rs || libmath_lib.rlib"));
         assert!(ninja.contains("--extern math_lib=libmath_lib.rlib -L ."));
+    }
+
+    #[test]
+    fn generate_injects_build_script_flags_and_env() {
+        let mut makefile = empty_makefile();
+        makefile.build_script_outputs = vec![crate::build_script::BuildScriptOutput {
+            target: "hello".into(),
+            source: "build.rs".into(),
+            out_dir: "/tmp/out".into(),
+            link_libs: vec!["static=foo".into()],
+            link_search: vec!["native=/tmp/lib".into()],
+            cfgs: vec!["has_generated".into()],
+            env: vec![("FOO".into(), "bar".into())],
+            rerun_if_changed: vec!["build.rs".into()],
+            generated_files: vec!["/tmp/out/generated.rs".into()],
+            warnings: vec![],
+        }];
+        let ninja = generate(&makefile, false, None, None).unwrap();
+        assert!(ninja.contains("--cfg has_generated"));
+        assert!(ninja.contains("-L native=/tmp/lib"));
+        assert!(ninja.contains("-l static=foo"));
+        assert!(ninja.contains("rustc_env = OUT_DIR='/tmp/out' FOO='bar'"));
+        assert!(ninja.contains("| /tmp/out/generated.rs build.rs"));
     }
 
     #[test]
@@ -1119,6 +1213,8 @@ mod tests {
                 found: true,
             }],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("cflags = -I/usr/include"));
@@ -1169,6 +1265,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         }
     }
 
@@ -1321,6 +1419,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         };
         let ninja = generate(&makefile, false, None, Some(&host)).unwrap();
         std::fs::write(dir.join("build.ninja"), ninja).unwrap();

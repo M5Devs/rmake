@@ -292,6 +292,7 @@ fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
     let target = target_for_check(context.target, name, context.host_set);
     let is_host = context.host_set.contains(name.as_str()) || crate_type == "proc-macro";
 
+    let build_script = crate::build_script::output_for(context.rmakefile, name);
     run_metadata_check(
         context.edition,
         context.profile_flags,
@@ -306,6 +307,7 @@ fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
         is_host,
         context.tmp_dir,
         context.extra_lib_dirs,
+        build_script,
     )
 }
 
@@ -363,6 +365,7 @@ fn run_metadata_check(
     emit_link: bool,
     out_dir: &Path,
     extra_lib_dirs: &[PathBuf],
+    build_script: Option<&crate::build_script::BuildScriptOutput>,
 ) -> Result<()> {
     for source in sources {
         if !Path::new(source).exists() {
@@ -410,6 +413,21 @@ fn run_metadata_check(
     }
     for lib_dir in extra_lib_dirs {
         command.arg("-L").arg(lib_dir);
+    }
+    if let Some(build_script) = build_script {
+        command.env("OUT_DIR", &build_script.out_dir);
+        for (name, value) in &build_script.env {
+            command.env(name, value);
+        }
+        for cfg in &build_script.cfgs {
+            command.arg("--cfg").arg(cfg);
+        }
+        for search in &build_script.link_search {
+            command.arg("-L").arg(search);
+        }
+        for lib in &build_script.link_libs {
+            command.arg("-l").arg(lib);
+        }
     }
     for source in sources {
         command.arg(source);
@@ -468,6 +486,8 @@ mod tests {
             system_libs: vec![],
             system_libraries: vec![],
             subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
         }
     }
 

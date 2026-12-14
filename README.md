@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.4.1" src="https://img.shields.io/badge/version-0.4.1-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.5.0" src="https://img.shields.io/badge/version-0.5.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -85,7 +85,7 @@ the real build begin.
 
 ### C and C++ are first-class
 
-No `build.rs`, no `cc` crate, no shell scripts hidden in a build dependency.
+No `build.rs` required, no `cc` crate, no shell scripts hidden in a build dependency.
 Declare a C library, point at its headers, and link it:
 
 ```rmake
@@ -103,6 +103,48 @@ RMake compiles the C sources with `gcc`, archives them with `ar`, and passes the
 right `-L`, `-l`, and include flags to `rustc`. Both `gcc` and `g++` emit
 `-MMD` depfiles, so editing an included `.h`/`.hpp` rebuilds the dependent
 objects and re-archives the library.
+
+### Native `build.rs` execution
+
+Existing crates can keep their build scripts. Declare one target at a time:
+
+```rmake
+add_rust_library(my_lib SOURCES src/lib.rs)
+target_build_script(my_lib SOURCES build.rs)
+```
+
+RMake compiles the script for the **host** with `rustc`, then runs it with the
+Cargo environment (`TARGET`, `HOST`, `OUT_DIR`, `OPT_LEVEL`, `PROFILE`,
+`CARGO_MANIFEST_DIR`, and `CARGO_FEATURE_*`). `cargo:` directives on stdout are
+translated into rustc flags, environment variables, and Ninja dependencies:
+
+- `cargo:rustc-link-lib` → `-l`
+- `cargo:rustc-link-search` → `-L`
+- `cargo:rustc-cfg` → `--cfg`
+- `cargo:rustc-env` → environment for the target's `rustc`
+- `cargo:warning` → terminal warning
+- `cargo:rerun-if-changed` → Ninja implicit dependency
+
+`RMake.toml` accepts the same idea with `build = "build.rs"` under `[project]`,
+`[[bin]]`, or `[[lib]]`. `rmake from-cargo` emits `target_build_script(...)`
+automatically when `Cargo.toml` has `package.build` or a `build.rs` file exists.
+
+### Retire a `build.rs`
+
+For the common `cc::Build` chain, convert the imperative script into declarative
+directives:
+
+```bash
+rmake convert-build-rs                    # print directives for ./build.rs
+rmake convert-build-rs --output RMakefile # append to an existing RMakefile
+rmake from-cargo --convert-build-rs       # convert Cargo + build.rs in one step
+```
+
+The converter recognizes `.file(...)`, `.files([...])`, `.include(...)`,
+`.includes([...])`, `.compile(...)`, `.cpp(true)`, and
+`cargo:rustc-link-lib` / `cargo:rustc-link-search` prints. It emits
+`add_c_library` (or `add_cpp_library`), `target_include_directories`, and
+`target_link_crates`. After verification, the original `build.rs` can be retired.
 
 ### One command from Cargo
 
@@ -142,7 +184,8 @@ flowchart LR
 
 RMake is intentionally small. The parser understands a fixed set of directives,
 the generator emits deterministic Ninja, and the cache is content-addressed. There
-is no plugin system, no hidden build script, and no second resolver.
+is no plugin system, no hidden build script, and no second resolver. Build
+scripts are opt-in and declared with `target_build_script`.
 
 ---
 
@@ -383,6 +426,7 @@ Useful flags:
 rmake from-cargo --print                 # write to stdout, do not touch disk
 rmake from-cargo --output RMakefile.gen  # choose a different output path
 rmake from-cargo --force                 # overwrite an existing file
+rmake from-cargo --convert-build-rs      # convert build.rs into declarative directives
 ```
 
 What gets migrated:
@@ -391,6 +435,9 @@ What gets migrated:
 - `[dependencies]` with string or table syntax.
 - Hyphenated names are mapped to Rust crate names for linking.
 - Packages with both a binary and a library get `<name>_lib` plus a link edge.
+- `package.build` (or a default `build.rs`) becomes `target_build_script(...)`.
+  Add `--convert-build-rs` to replace it with declarative `add_c_library` /
+  `add_cpp_library` directives instead.
 
 What is reported instead of guessed:
 
@@ -486,6 +533,9 @@ rmake init --template wasm my-app
 | `rmake init [dir]` | Scaffold a new project (`rust-bin`, `rust-c`, or `wasm`). |
 | `rmake init --template wasm [dir]` | Scaffold a WASM cdylib with an HTML harness. |
 | `rmake from-cargo` | Convert `Cargo.toml` in the current directory to `RMakefile`. |
+| `rmake from-cargo --convert-build-rs` | Convert Cargo metadata and translate `build.rs` to declarative directives. |
+| `rmake convert-build-rs [path]` | Convert a `build.rs` (default `./build.rs`) into RMake directives. |
+| `rmake convert-build-rs --output <file>` | Append generated directives to an existing RMakefile. |
 | `rmake clean-cache` | Delete the global artifact cache. |
 
 ### Directives
@@ -505,6 +555,7 @@ rmake init --template wasm my-app
 | `target_link_system_libraries(<target> PRIVATE <libs...>)` | Link system libraries such as `m` or `pthread`. |
 | `set_target_linker(<target> <linker>)` | Select a linker for one target. |
 | `fetch_crate(<name> VERSION <version>)` | Download and compile a crates.io dependency. |
+| `target_build_script(<target> SOURCES <file>)` | Compile and run a Cargo-style `build.rs` for one target. |
 | `add_subdirectory(<dir>)` | Merge a child build file into the global DAG. |
 | `find_system_library(<NAME> NAMES <names...> [PKG_CONFIG <pkg>] [HEADERS <headers...>] [REQUIRED])` | Discover a system library with pkg-config or standard paths. |
 
@@ -522,6 +573,7 @@ highlighted by the editor grammar and reserved for future variable expansion.
 | [`examples/m3_features`](examples/m3_features) | Per-target compile options. |
 | [`examples/c_interop`](examples/c_interop) | C library, headers, and a system library. |
 | [`examples/fetch_demo`](examples/fetch_demo) | Fetching `itoa` from crates.io. |
+| [`examples/build_script_demo`](examples/build_script_demo) | Native `build.rs` execution with `OUT_DIR` code generation and `cargo:rustc-cfg`. |
 
 Run any of them with:
 

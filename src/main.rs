@@ -1,6 +1,7 @@
 #[macro_use]
 mod error;
 mod cache;
+mod build_script;
 mod cli;
 mod converter;
 mod executor;

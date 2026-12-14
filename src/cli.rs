@@ -2,6 +2,7 @@ use crate::error::Result;
 use std::path::Path;
 use std::process::Command;
 
+use crate::build_script;
 use crate::cache;
 use crate::converter;
 use crate::executor;
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "0.4.1";
+const VERSION: &str = "0.5.0";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",
@@ -40,6 +41,7 @@ Commands:
   init         Scaffold a new RMake project
   clean-cache  Wipe the global library artifact cache (~/.rmake/cache by default)
   from-cargo   Convert a Cargo.toml project in the current directory into an RMakefile
+  convert-build-rs  Convert a build.rs into declarative RMake directives
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -127,7 +129,20 @@ Options:
   -o, --output <OUTPUT>  [default: RMakefile]
       --force            Overwrite an existing output file
       --print            Print the generated RMakefile to stdout instead of writing it
+      --convert-build-rs Convert build.rs into declarative RMake directives
   -h, --help             Print help
+";
+
+const CONVERT_BUILD_RS_HELP: &str = "\
+Convert a build.rs into declarative RMake directives
+
+Usage: rmake convert-build-rs [OPTIONS] [PATH]
+
+Options:
+  -o, --output <FILE>  Write or append the generated directives to FILE
+      --target <TARGET> Target that should link the converted library
+      --force           Overwrite FILE instead of appending
+  -h, --help            Print help
 ";
 
 #[derive(Debug)]
@@ -166,6 +181,13 @@ pub enum Commands {
         output: String,
         force: bool,
         print: bool,
+        convert_build_rs: bool,
+    },
+    ConvertBuildRs {
+        path: String,
+        output: Option<String>,
+        target: Option<String>,
+        force: bool,
     },
 }
 
@@ -232,7 +254,14 @@ fn dispatch(command: Commands) -> Result<()> {
             output,
             force,
             print,
-        } => run_from_cargo(&output, force, print),
+            convert_build_rs,
+        } => run_from_cargo(&output, force, print, convert_build_rs),
+        Commands::ConvertBuildRs {
+            path,
+            output,
+            target,
+            force,
+        } => run_convert_build_rs(&path, output.as_deref(), target.as_deref(), force),
     }
 }
 
@@ -257,6 +286,7 @@ fn parse_args(args: &[String]) -> Result<Option<Commands>> {
         "init" => parse_init(&args[1..]).map(Some),
         "clean-cache" => parse_clean_cache(&args[1..]).map(Some),
         "from-cargo" => parse_from_cargo(&args[1..]).map(Some),
+        "convert-build-rs" => parse_convert_build_rs(&args[1..]).map(Some),
         other if other.starts_with('-') => {
             bail!("unknown option '{other}'\n\n{GENERAL_HELP}")
         }
@@ -485,6 +515,7 @@ fn parse_from_cargo(args: &[String]) -> Result<Commands> {
     let mut output = DEFAULT_MAKEFILE.to_string();
     let mut force = false;
     let mut print = false;
+    let mut convert_build_rs = false;
     let mut index = 0;
     while index < args.len() {
         let argument = args[index].as_str();
@@ -492,6 +523,7 @@ fn parse_from_cargo(args: &[String]) -> Result<Commands> {
             "-o" | "--output" => output = take_value(args, &mut index, "--output")?,
             "--force" => force = true,
             "--print" => print = true,
+            "--convert-build-rs" => convert_build_rs = true,
             "-h" | "--help" => {
                 print!("{FROM_CARGO_HELP}");
                 std::process::exit(0);
@@ -507,6 +539,49 @@ fn parse_from_cargo(args: &[String]) -> Result<Commands> {
         output,
         force,
         print,
+        convert_build_rs,
+    })
+}
+
+fn parse_convert_build_rs(args: &[String]) -> Result<Commands> {
+    let mut path = "build.rs".to_string();
+    let mut output = None;
+    let mut target = None;
+    let mut force = false;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        match argument {
+            "-o" | "--output" => output = Some(take_value(args, &mut index, "--output")?),
+            "--target" => target = Some(take_value(args, &mut index, "--target")?),
+            "--force" => force = true,
+            "-h" | "--help" => {
+                print!("{CONVERT_BUILD_RS_HELP}");
+                std::process::exit(0);
+            }
+            _ if argument.starts_with("--output=") => {
+                output = Some(argument["--output=".len()..].to_string())
+            }
+            _ if argument.starts_with("--target=") => {
+                target = Some(argument["--target=".len()..].to_string())
+            }
+            other if other.starts_with('-') => {
+                bail!("unknown option '{other}' for 'convert-build-rs'\n\n{CONVERT_BUILD_RS_HELP}")
+            }
+            other => {
+                if path != "build.rs" {
+                    bail!("unexpected extra path argument '{other}' for 'convert-build-rs'");
+                }
+                path = other.to_string();
+            }
+        }
+        index += 1;
+    }
+    Ok(Commands::ConvertBuildRs {
+        path,
+        output,
+        target,
+        force,
     })
 }
 
@@ -685,7 +760,8 @@ fn run_build(
     linker: Option<&str>,
     target: Option<&str>,
 ) -> Result<()> {
-    let rmakefile = prepare_project(file)?;
+    let mut rmakefile = prepare_project(file)?;
+    build_script::execute_all(&mut rmakefile, release, target)?;
 
     // Discover pre-built external crates (lib*.rlib) for --extern flags.
     // Declared targets are compiled by this RMakefile, so they must not be
@@ -721,7 +797,8 @@ fn run_check(
     linker: Option<&str>,
     target: Option<&str>,
 ) -> Result<()> {
-    let rmakefile = prepare_project(file)?;
+    let mut rmakefile = prepare_project(file)?;
+    build_script::execute_all(&mut rmakefile, release, target)?;
 
     // Discover pre-built external crates (lib*.rlib) for --extern flags.
     let extern_libs = discover_extern_libs_excluding(&rmakefile);
@@ -747,7 +824,8 @@ fn run_test(
     filter: Option<&str>,
     no_run: bool,
 ) -> Result<()> {
-    let rmakefile = prepare_project(file)?;
+    let mut rmakefile = prepare_project(file)?;
+    build_script::execute_all(&mut rmakefile, release, target)?;
     if rmakefile.tests.is_empty() {
         bail!("no test targets defined in the build file");
     }
@@ -856,14 +934,42 @@ fn run_clean_cache() -> Result<()> {
     Ok(())
 }
 
-fn run_from_cargo(output: &str, force: bool, print: bool) -> Result<()> {
+fn run_from_cargo(
+    output: &str,
+    force: bool,
+    print: bool,
+    convert_build_rs: bool,
+) -> Result<()> {
     let current_dir = std::env::current_dir()?;
-    let content = converter::convert_dir(&current_dir)?;
+    let content = if convert_build_rs {
+        converter::convert_dir_with_options(&current_dir, true)?
+    } else {
+        converter::convert_dir(&current_dir)?
+    };
     if print {
         print!("{content}");
     } else {
         converter::write_rmakefile(Path::new(output), &content, force)?;
         eprintln!("rmake: wrote {output}");
+    }
+    Ok(())
+}
+
+fn run_convert_build_rs(
+    path: &str,
+    output: Option<&str>,
+    target: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    let directives = converter::convert_build_rs_file(Path::new(path), target)?;
+    match output {
+        Some(output) => {
+            converter::write_or_append(Path::new(output), &directives, force)?;
+            eprintln!(
+                "rmake: wrote build.rs directives to {output}; build.rs can safely be retired after verification"
+            );
+        }
+        None => print!("{directives}"),
     }
     Ok(())
 }
@@ -1001,11 +1107,54 @@ mod tests {
                 output,
                 force,
                 print,
+                convert_build_rs,
             } => {
                 assert_eq!(output, "RMakefile.gen");
                 assert!(force);
                 assert!(print);
+                assert!(!convert_build_rs);
             }
+            _ => panic!("expected from-cargo"),
+        }
+    }
+
+    #[test]
+    fn parses_convert_build_rs_options() {
+        let parsed = parse_args(&args(&[
+            "convert-build-rs",
+            "custom.rs",
+            "--target",
+            "app",
+            "--output=RMakefile",
+            "--force",
+        ]))
+        .unwrap()
+        .unwrap();
+        match parsed {
+            Commands::ConvertBuildRs {
+                path,
+                output,
+                target,
+                force,
+            } => {
+                assert_eq!(path, "custom.rs");
+                assert_eq!(output.as_deref(), Some("RMakefile"));
+                assert_eq!(target.as_deref(), Some("app"));
+                assert!(force);
+            }
+            _ => panic!("expected convert-build-rs"),
+        }
+    }
+
+    #[test]
+    fn parses_from_cargo_convert_build_rs_flag() {
+        let parsed = parse_args(&args(&["from-cargo", "--convert-build-rs"]))
+            .unwrap()
+            .unwrap();
+        match parsed {
+            Commands::FromCargo {
+                convert_build_rs, ..
+            } => assert!(convert_build_rs),
             _ => panic!("expected from-cargo"),
         }
     }

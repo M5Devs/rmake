@@ -14,14 +14,14 @@ if [ "${1:-}" = "--test" ]; then
 fi
 
 echo "==> Bootstrapping rmake with rustc"
-rustc --edition 2021 -C debuginfo=0 src/main.rs -o rmake-bootstrap
+rustc --edition 2021 -D warnings -C debuginfo=0 src/main.rs -o rmake-bootstrap
 
 echo "==> Building the full release binary with rmake"
 ./rmake-bootstrap build --release
 
 if [ "$run_tests" = true ]; then
     echo "==> Compiling and running the test suite"
-    rustc --edition 2021 --test src/main.rs -o rmake-tests
+    rustc --edition 2021 -D warnings --test src/main.rs -o rmake-tests
     ./rmake-tests
 fi
 
