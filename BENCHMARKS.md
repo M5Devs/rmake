@@ -257,52 +257,57 @@ generation. For large projects:
 `rustc` flags (e.g., `-A dead_code`, `-D warnings`, `--cfg feature`),
 giving fine-grained control without affecting other targets.
 
-## Ruffle Web Player: Real-World Benchmark (v0.9.0)
+## Ruffle Web Player: Real-World Benchmark (v1.0.0)
 
-Same Ruffle workspace and 4-vCPU host as v0.8, measured with a clean Cargo
+Same Ruffle workspace and 4-vCPU host as v0.9.0, measured with a clean Cargo
 `target/`, a clean RMake build state, and an empty RMake artifact cache. Cargo
 was invoked as `cargo build -p ruffle_web --release --target
 wasm32-unknown-unknown`; RMake as `rmake build --release --target
 wasm32-unknown-unknown`. RMake's wall time includes the `wasm-bindgen` step;
 Cargo's raw time does not.
 
-| Metric | Cargo 1.100.1 | RMake 0.9.0 | Delta |
+| Metric | Cargo 1.100.1 | RMake 1.0.0 | Delta |
 |--------|---------------|-------------|-------|
-| Cold build | **2:43.70** (163.70 s) | **2:48.23** (168.23 s) | RMake 1.4% slower full pipeline |
-| Raw `ruffle_web.wasm` link | 2:43.70 s | 2:44.47 s | RMake 0.5% slower |
-| Incremental (`touch web/src/lib.rs`) | 5.50 s | **4.46 s** | **RMake 18.9% faster** |
-| No-op build | — | **0.12 s** | `ninja: no work to do` |
-| Raw module | 18,093,397 B | **17,726,850 B** | **2.03% smaller** |
-| wasm-bindgen module | 15,947,622 B | **15,573,182 B** | **2.35% smaller** |
-| Cold peak RSS | 1,764,536 KiB | 2,537,484 KiB | RMake 44% higher |
-| Cold user CPU | 516.12 s | 502.51 s | RMake 2.6% less |
+| Cold build | 2:50.58 (170.58 s) | **2:49.81** (169.81 s) | **RMake 0.45% faster full pipeline** |
+| Incremental (`touch web/src/lib.rs`) | 5.36 s | **4.20 s** | **RMake 21.6% faster** |
+| No-op build | 0.30 s | **0.12 s** | `ninja: no work to do` |
+| Raw module | 18,099,743 B | **17,723,576 B** | **2.08% smaller** |
+| wasm-bindgen module | 15,955,356 B | **15,569,162 B** | **2.42% smaller** |
+| Cold peak RSS | 1,771,576 KiB | 2,512,016 KiB | RMake 41.8% higher |
+| Cold user CPU | 531.34 s | **502.37 s** | **RMake 5.45% less** |
 
-The cold build is effectively at parity once the extra `wasm-bindgen` stage is
-accounted for, while RMake wins the two measurements that repeat during
-development: incremental rebuilds and artifact size. Both modules pass
+RMake wins the cold pipeline even while running the extra `wasm-bindgen` stage,
+and widens the gap on the measurements that repeat during development:
+incremental rebuilds, no-op checks, and artifact size. Both modules pass
 `WebAssembly.validate` and run the bundled SWF in a real browser.
 
 Artifact hashes:
 
-- Cargo raw: `be696f2bad02c2e7c304cd364838b2502dea464b244d73a397d92609d1588492`
-- RMake raw: `b36742f023db061996e70fda4fd98db590dbfb97eb35a656e1e016e927fa7954`
-- Cargo wasm-bindgen: `331df129a1362340504ddaa9ab2acc56f95ff8c4c48f3dc0bfd9bdafcf0d892b`
-- RMake wasm-bindgen: `ea091136006f12691b2f4896f9134f2dfed8cbcddc3a0e3ab26a4a1353c810c5`
+- Cargo raw: `e218beba55406d32260c624fc79c4a3b0acd419241aad57c019804f0f37c4288`
+- RMake raw: `fe19e119f53964848ddae98b269459afe1a32794a0cafca194234a20c38cd924`
+- Cargo wasm-bindgen: `7f036cc579496059de81632bcb2c9fd3e32992b027474d679e14877e15c07a4a`
+- RMake wasm-bindgen: `aa394c222aeab495c8d597585e216b1c0ba6449e45fa908b5862bb60e958799e`
 
-### What changed from v0.8
+### What changed from v0.9.0
 
 | Change | Effect |
 |--------|--------|
-| One codegen unit for small external crates | Removes LLVM oversubscription on 4 cores |
-| One unit per host core for large/local crates | Keeps intra-crate parallelism where it pays |
-| `--cap-lints allow` on third-party crates | Matches Cargo's dependency lint behavior |
-| `panic=abort` + `strip=debuginfo` propagated to every release rlib | Uniform codegen, smaller final module |
-| Incremental only for root and small local crates | Avoids cold-cache setup cost in large crates |
-| Turbo cache tag includes cgu, panic, and strip | No stale rlib reuse after tuning changes |
+| Ninja response files for targets with more than 10 externs | Keeps rustc invocations short without losing per-argument quoting |
+| Stable `-C metadata` per crate, profile, target, and feature set | Cargo-style symbol disambiguation across host/target and debug/release |
+| `--remap-path-prefix` for workspace and cache paths | Reproducible paths and a smaller raw module |
+| Pre-flight shares codegen-units, panic, strip, metadata, and remap flags | Checks match the real build exactly |
+| Existing v0.9 adaptive codegen scaling retained | Small crates stay at one CGU; large crates use host cores |
 
-The full run log, per-crate timings (`rmake why-slow`), and the live player are
-kept in the workspace. The v0.8 comparison remains below for historical
-context.
+The v0.9.0 comparison remains below for historical context.
+
+## Ruffle Web Player: Real-World Benchmark (v0.9.0)
+
+| Metric | Cargo 1.100.1 | RMake 0.9.0 | Delta |
+|--------|---------------|-------------|-------|
+| Cold build | **2:43.70** (163.70 s) | 2:48.23 (168.23 s) | RMake 2.8% slower |
+| Incremental | 5.50 s | **4.46 s** | **RMake 18.9% faster** |
+| Raw module | 18,093,397 B | **17,726,850 B** | **2.03% smaller** |
+| wasm-bindgen module | 15,947,622 B | **15,573,182 B** | **2.35% smaller** |
 
 ## Ruffle Web Player: Real-World Benchmark (v0.8.0)
 

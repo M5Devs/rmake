@@ -13,6 +13,22 @@ const RUSTC_LIB_RULE: &str = "rule rustc_lib\n  command = env $rustc_env rustc $
 
 const RUSTC_TEST_RULE: &str = "rule rustc_test\n  command = env $rustc_env rustc --test $rustc_flags -o $out $sources\n  description = TEST $out\n";
 
+/// Ninja response-file variants. Rustc reads one argument per line from an
+/// `@file`, so the sentinel-separated content is converted to newlines by the
+/// POSIX `tr` builtin before rustc runs.
+const RUSTC_RSP_RULE: &str = "rule rustc_rsp\n  command = tr '\\037' '\\n' < $rspfile > $rsp_args && env $rustc_env rustc @$rsp_args -o $out $sources && rm -f $rsp_args\n  rspfile = $rspfile_path\n  rspfile_content = $rustc_rsp_flags\n  description = RUSTC $out\n";
+
+const RUSTC_LIB_RSP_RULE: &str = "rule rustc_lib_rsp\n  command = tr '\\037' '\\n' < $rspfile > $rsp_args && env $rustc_env rustc @$rsp_args --emit=metadata=$rmeta,link -o $rlib $sources && rm -f $rsp_args\n  rspfile = $rspfile_path\n  rspfile_content = $rustc_rsp_flags\n  description = RUSTC $out\n";
+
+const RUSTC_TEST_RSP_RULE: &str = "rule rustc_test_rsp\n  command = tr '\\037' '\\n' < $rspfile > $rsp_args && env $rustc_env rustc --test @$rsp_args -o $out $sources && rm -f $rsp_args\n  rspfile = $rspfile_path\n  rspfile_content = $rustc_rsp_flags\n  description = TEST $out\n";
+
+/// Cargo switches to an `@argfile` once the command line grows past the
+/// platform limit. RMake uses the same idea earlier for dependency-heavy
+/// crates, where a long `--extern` list would otherwise be copied for every
+/// process launch.
+const RSP_EXTERN_THRESHOLD: usize = 10;
+const RSP_SEPARATOR: char = '\u{1f}';
+
 const CC_RULE: &str = "rule cc\n  command = gcc $cflags -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = CC $out\n";
 
 const CXX_RULE: &str = "rule cxx\n  command = g++ $cxxflags -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = CXX $out\n";
@@ -84,6 +100,150 @@ fn final_codegen_units() -> usize {
 /// keep many of them in flight without oversubscribing host cores.
 fn host_codegen_units() -> usize {
     codegen_units_override().unwrap_or(SMALL_CRATE_CODEGEN_UNITS)
+}
+
+/// Whether response files may be used. They rely on POSIX `tr`; Windows builds
+/// keep the direct command line. `RMAKE_RSP=0` disables them for debugging.
+fn response_files_enabled() -> bool {
+    match std::env::var("RMAKE_RSP") {
+        Ok(value) if value == "0" || value.eq_ignore_ascii_case("false") => false,
+        Ok(value) if value == "1" || value.eq_ignore_ascii_case("true") => !cfg!(windows),
+        _ => !cfg!(windows),
+    }
+}
+
+/// Response files pay off when a target has many `--extern` arguments.
+fn should_use_response_file(extern_flags: &str) -> bool {
+    response_files_enabled()
+        && extern_flags
+            .split_whitespace()
+            .filter(|flag| *flag == "--extern")
+            .count()
+            > RSP_EXTERN_THRESHOLD
+}
+
+/// Split a shell-style flag string into individual rustc arguments. RMake
+/// stores flags as strings, but rustc response files need one argument per
+/// line, so quoted feature cfgs and `--key value` pairs must be separated.
+fn shell_words(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in value.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            } else {
+                current.push(character);
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            character if character.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Ninja writes this value verbatim, so arguments are separated by a sentinel
+/// that the rule turns into one newline per rustc argument.
+fn response_file_content(flags: &[String]) -> String {
+    let mut args = Vec::new();
+    for flag in flags {
+        args.extend(shell_words(flag));
+    }
+    args.join(&RSP_SEPARATOR.to_string())
+}
+
+/// Stable 64-bit FNV-1a hash for Cargo-style `-C metadata` disambiguators.
+fn fnv1a(parts: &[&str]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Cargo adds `-C metadata` to every unit so identical crate names from
+/// different profiles, targets, or feature sets cannot collide in symbols.
+pub(crate) fn metadata_flag(
+    name: &str,
+    crate_type: &str,
+    target: Option<&str>,
+    release: bool,
+    features: &[String],
+) -> String {
+    let profile = if release { "release" } else { "debug" };
+    let mut parts = vec![name, crate_type, target.unwrap_or("host"), profile];
+    parts.extend(features.iter().map(String::as_str));
+    format!("-C metadata={:016x}", fnv1a(&parts))
+}
+
+/// Remap absolute workspace and cache paths, matching Cargo's reproducibility
+/// work. Disable with `RMAKE_REMAP_PATHS=0`.
+pub(crate) fn remap_path_flags() -> Vec<String> {
+    if std::env::var("RMAKE_REMAP_PATHS")
+        .map(|value| value == "0" || value.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
+    let mut flags = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        flags.push(format!(
+            "--remap-path-prefix={}=.",
+            cwd.to_string_lossy().replace('\\', "/")
+        ));
+    }
+    let cache_dir = std::env::var("RMAKE_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            std::path::PathBuf::from(home).join(".rmake").join("cache")
+        });
+    flags.push(format!(
+        "--remap-path-prefix={}=/cargo/registry",
+        cache_dir.to_string_lossy().replace('\\', "/")
+    ));
+    flags
+}
+
+/// Profile flags shared by generation and preflight: Cargo-compatible
+/// codegen units, panic strategy, and debuginfo stripping.
+pub(crate) fn preflight_profile_flags(release: bool, target: Option<&str>) -> String {
+    let base = if release { RELEASE_FLAGS } else { DEBUG_FLAGS };
+    let mut flags = format!("{base} -C codegen-units={}", large_codegen_units());
+    if panic_abort(release, target) {
+        flags.push_str(" -C panic=abort");
+    }
+    if strip_debuginfo(release, target) {
+        flags.push_str(" -C strip=debuginfo");
+    }
+    flags
 }
 
 /// Normalize a crate/target name for comparisons (`foo-bar` and `foo_bar`
@@ -268,6 +428,9 @@ pub fn generate(
     out.push_str(RUSTC_RULE);
     out.push_str(RUSTC_LIB_RULE);
     out.push_str(RUSTC_TEST_RULE);
+    out.push_str(RUSTC_RSP_RULE);
+    out.push_str(RUSTC_LIB_RSP_RULE);
+    out.push_str(RUSTC_TEST_RSP_RULE);
     out.push_str(CC_RULE);
     out.push_str(CXX_RULE);
     out.push_str(AR_RULE);
@@ -572,6 +735,7 @@ pub fn generate(
             );
             let extern_flags =
                 extern_flags(&library.name, &rust_deps, extern_outputs, &aliases, &crate_names);
+            let use_rsp = should_use_response_file(&extern_flags);
             let mut lib_path_flag = lib_path_flags(&rust_deps, extern_outputs);
             if target.is_some()
                 && !host_set.is_empty()
@@ -592,15 +756,24 @@ pub fn generate(
                 target,
             );
             let compile_options = compile_options_for(&library.name, rmakefile);
+            let features = feature_flags(rmakefile, &library.name);
             let mut flags: Vec<String> = vec![
                 format!("--edition {}", target_edition(rmakefile, &library.name, edition)),
                 artifact_flags,
                 format!("--crate-type {}", library.crate_type),
                 format!("--crate-name {}", internal_crate_name(rmakefile, &library.name)),
-                extern_flags,
+                metadata_flag(
+                    &library.name,
+                    &library.crate_type,
+                    target,
+                    release,
+                    &features,
+                ),
+                extern_flags.clone(),
                 lib_path_flag,
             ];
-            flags.extend(feature_flags(rmakefile, &library.name));
+            flags.extend(features.iter().cloned());
+            flags.extend(remap_path_flags());
             if let Some(target_flag) = rustc_target_flag(target, &library.name, &HashSet::new()) {
                 flags.push(target_flag);
             }
@@ -634,9 +807,10 @@ pub fn generate(
                 let rmeta = metadata_output(library, false);
                 writeln!(
                     out,
-                    "build {} {}: rustc_lib {}{}",
+                    "build {} {}: {} {}{}",
                     output,
                     rmeta,
+                    if use_rsp { "rustc_lib_rsp" } else { "rustc_lib" },
                     library.sources.join(" "),
                     implicit
                 )?;
@@ -645,14 +819,20 @@ pub fn generate(
             } else {
                 writeln!(
                     out,
-                    "build {}: rustc {}{}",
+                    "build {}: {} {}{}",
                     output,
+                    if use_rsp { "rustc_rsp" } else { "rustc" },
                     library.sources.join(" "),
                     implicit
                 )?;
             }
             writeln!(out, "  sources = {}", library.sources.join(" "))?;
             writeln!(out, "  rustc_flags = {}", flags_str)?;
+            if use_rsp {
+                writeln!(out, "  rustc_rsp_flags = {}", response_file_content(&flags))?;
+                writeln!(out, "  rspfile_path = {output}.rsp")?;
+                writeln!(out, "  rsp_args = {output}.rsp.args")?;
+            }
             let pool = if library.crate_type == "cdylib" {
                 "heavy_link_pool"
             } else {
@@ -691,18 +871,22 @@ pub fn generate(
             );
             let extern_flags =
                 extern_flags(&library.name, &rust_deps, extern_outputs, &aliases, &crate_names);
+            let use_rsp = should_use_response_file(&extern_flags);
             let lib_path_flag = lib_path_flags(&rust_deps, extern_outputs);
             let external = is_external_target(rmakefile, &library.name, &library.sources);
             let compile_options = compile_options_for(&library.name, rmakefile);
+            let features = feature_flags(rmakefile, &library.name);
             let mut flags: Vec<String> = vec![
                 format!("--edition {}", target_edition(rmakefile, &library.name, edition)),
                 host_profile_flags.clone(),
                 format!("--crate-type {}", library.crate_type),
                 format!("--crate-name {}", internal_crate_name(rmakefile, &library.name)),
-                extern_flags,
+                metadata_flag(&library.name, &library.crate_type, None, release, &features),
+                extern_flags.clone(),
                 lib_path_flag,
             ];
-            flags.extend(feature_flags(rmakefile, &library.name));
+            flags.extend(features.iter().cloned());
+            flags.extend(remap_path_flags());
             if library.crate_type == "proc-macro" {
                 flags.push("--extern proc_macro".to_string());
             }
@@ -735,9 +919,10 @@ pub fn generate(
                 let rmeta = metadata_output(library, true);
                 writeln!(
                     out,
-                    "build {} {}: rustc_lib {}{}",
+                    "build {} {}: {} {}{}",
                     output,
                     rmeta,
+                    if use_rsp { "rustc_lib_rsp" } else { "rustc_lib" },
                     library.sources.join(" "),
                     implicit
                 )?;
@@ -746,14 +931,20 @@ pub fn generate(
             } else {
                 writeln!(
                     out,
-                    "build {}: rustc {}{}",
+                    "build {}: {} {}{}",
                     output,
+                    if use_rsp { "rustc_rsp" } else { "rustc" },
                     library.sources.join(" "),
                     implicit
                 )?;
             }
             writeln!(out, "  sources = {}", library.sources.join(" "))?;
             writeln!(out, "  rustc_flags = {}", flags_str)?;
+            if use_rsp {
+                writeln!(out, "  rustc_rsp_flags = {}", response_file_content(&flags))?;
+                writeln!(out, "  rspfile_path = {output}.rsp")?;
+                writeln!(out, "  rsp_args = {output}.rsp.args")?;
+            }
             writeln!(out, "  pool = codegen_pool")?;
             if !env.is_empty() {
                 writeln!(out, "  rustc_env = {env}")?;
@@ -786,18 +977,22 @@ pub fn generate(
         let implicit =
             implicit_inputs(build_script, None, &dep_refs, &c_lib_names, &dep_outputs);
         let extern_flags = extern_flags(&executable.name, &rust_deps, &dep_outputs, &aliases, &crate_names);
+        let use_rsp = should_use_response_file(&extern_flags);
         let mut lib_path_flag = lib_path_flags(&rust_deps, &dep_outputs);
         if target.is_some() && !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
             lib_path_flag.push_str(" -L host");
         }
+        let features = feature_flags(rmakefile, &executable.name);
         let mut flags: Vec<String> = vec![
             format!("--edition {}", target_edition(rmakefile, &executable.name, edition)),
             final_profile_flags.clone(),
             format!("--crate-name {}", target_crate_name(rmakefile, &executable.name)),
-            extern_flags,
+            metadata_flag(&executable.name, "bin", target, release, &features),
+            extern_flags.clone(),
             lib_path_flag,
         ];
-        flags.extend(feature_flags(rmakefile, &executable.name));
+        flags.extend(features.iter().cloned());
+        flags.extend(remap_path_flags());
         if let Some(target_flag) = rustc_target_flag(target, &executable.name, &host_set) {
             flags.push(target_flag);
         }
@@ -828,13 +1023,19 @@ pub fn generate(
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
-            "build {}: rustc {}{}",
+            "build {}: {} {}{}",
             executable.name,
+            if use_rsp { "rustc_rsp" } else { "rustc" },
             executable.sources.join(" "),
             implicit
         )?;
         writeln!(out, "  sources = {}", executable.sources.join(" "))?;
         writeln!(out, "  rustc_flags = {}", flags_str)?;
+        if use_rsp {
+            writeln!(out, "  rustc_rsp_flags = {}", response_file_content(&flags))?;
+            writeln!(out, "  rspfile_path = {}.rsp", executable.name)?;
+            writeln!(out, "  rsp_args = {}.rsp.args", executable.name)?;
+        }
         writeln!(out, "  pool = heavy_link_pool")?;
         let env = rustc_env(&executable.name, build_script, &target_envs);
         if !env.is_empty() {
@@ -866,18 +1067,22 @@ pub fn generate(
         let implicit =
             implicit_inputs(build_script, None, &dep_refs, &c_lib_names, &dep_outputs);
         let extern_flags = extern_flags(&test.name, &rust_deps, &dep_outputs, &aliases, &crate_names);
+        let use_rsp = should_use_response_file(&extern_flags);
         let mut lib_path_flag = lib_path_flags(&rust_deps, &dep_outputs);
         if target.is_some() && !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
             lib_path_flag.push_str(" -L host");
         }
+        let features = feature_flags(rmakefile, &test.name);
         let mut flags: Vec<String> = vec![
             format!("--edition {}", target_edition(rmakefile, &test.name, edition)),
             final_profile_flags.clone(),
             format!("--crate-name {}", target_crate_name(rmakefile, &test.name)),
-            extern_flags,
+            metadata_flag(&test.name, "test", target, release, &features),
+            extern_flags.clone(),
             lib_path_flag,
         ];
-        flags.extend(feature_flags(rmakefile, &test.name));
+        flags.extend(features.iter().cloned());
+        flags.extend(remap_path_flags());
         if let Some(target_flag) = rustc_target_flag(target, &test.name, &host_set) {
             flags.push(target_flag);
         }
@@ -905,13 +1110,19 @@ pub fn generate(
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
-            "build {}: rustc_test {}{}",
+            "build {}: {} {}{}",
             test.name,
+            if use_rsp { "rustc_test_rsp" } else { "rustc_test" },
             test.sources.join(" "),
             implicit
         )?;
         writeln!(out, "  sources = {}", test.sources.join(" "))?;
         writeln!(out, "  rustc_flags = {}", flags_str)?;
+        if use_rsp {
+            writeln!(out, "  rustc_rsp_flags = {}", response_file_content(&flags))?;
+            writeln!(out, "  rspfile_path = {}.rsp", test.name)?;
+            writeln!(out, "  rsp_args = {}.rsp.args", test.name)?;
+        }
         writeln!(out, "  pool = heavy_link_pool")?;
         let env = rustc_env(&test.name, build_script, &target_envs);
         if !env.is_empty() {
@@ -1685,6 +1896,57 @@ mod tests {
             "rustc_flags = --edition 2021 -C opt-level=0 -C debuginfo=2 -C embed-bitcode=no -C codegen-units="
         ));
         assert!(ninja.contains("default hello"));
+    }
+
+    #[test]
+    fn shell_words_splits_rustc_arguments() {
+        assert_eq!(
+            shell_words("--cfg 'feature=\"wgsl-in\"' --extern a=b"),
+            vec!["--cfg", "feature=\"wgsl-in\"", "--extern", "a=b"]
+        );
+    }
+
+    #[test]
+    fn response_file_content_has_one_separator_per_argument() {
+        let content = response_file_content(&["--edition 2021".into(), "-C opt-level=3".into()]);
+        assert_eq!(
+            content,
+            ["--edition", "2021", "-C", "opt-level=3"].join(&RSP_SEPARATOR.to_string())
+        );
+    }
+
+    #[test]
+    fn metadata_flag_differs_by_profile_and_target() {
+        let debug = metadata_flag("demo", "rlib", None, false, &[]);
+        let release = metadata_flag("demo", "rlib", None, true, &[]);
+        let wasm = metadata_flag("demo", "rlib", Some("wasm32-unknown-unknown"), true, &[]);
+        assert_ne!(debug, release);
+        assert_ne!(release, wasm);
+        assert!(release.starts_with("-C metadata="));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn dependency_heavy_target_uses_response_file() {
+        let mut makefile = empty_makefile();
+        makefile.executables[0].name = "app".into();
+        makefile.executables[0].sources = vec!["src/app.rs".into()];
+        makefile.libraries = (0..RSP_EXTERN_THRESHOLD + 1)
+            .map(|index| crate::parser::RustLibrary {
+                name: format!("dep{index}"),
+                sources: vec![format!("src/dep{index}.rs")],
+                crate_type: "rlib".into(),
+            })
+            .collect();
+        makefile.links = vec![crate::parser::LinkCrates {
+            target: "app".into(),
+            dependencies: makefile.libraries.iter().map(|lib| lib.name.clone()).collect(),
+        }];
+        let ninja = generate(&makefile, true, None, None).unwrap();
+        assert!(ninja.contains("build app: rustc_rsp src/app.rs"));
+        assert!(ninja.contains("rspfile_path = app.rsp"));
+        assert!(ninja.contains("rsp_args = app.rsp.args"));
+        assert!(ninja.contains("rspfile_content = $rustc_rsp_flags"));
     }
 
     #[test]

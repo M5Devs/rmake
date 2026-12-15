@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.9.0" src="https://img.shields.io/badge/version-0.9.0-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -73,6 +73,14 @@ places Cargo is slow.
 RMake does not reimplement a scheduler. It emits a precise Ninja graph, and Ninja
 handles incremental rebuilds, parallelism, dependency ordering, and restat
 semantics. You get Ninja's maturity without writing Ninja by hand.
+
+### Cargo-compatible compiler plumbing
+
+RMake v1.0.0 adopts the low-level pieces Cargo uses to keep large builds
+predictable: stable `-C metadata` disambiguators, Cargo-style path remapping,
+and Ninja response files for dependency-heavy crates. Pre-flight runs with the
+same codegen-units, panic, strip, metadata, and remap flags as the real build,
+so a check and a build never disagree about the compiler configuration.
 
 ### Pre-flight beats "failed after two hours"
 
@@ -507,6 +515,12 @@ Override the codegen-unit count for every crate with
 release build, or `RMAKE_STRIP_DEBUGINFO=0` to keep debug sections. Cache
 entries include the codegen-unit, panic, and strip settings, so changing any of
 them invalidates reused `.rlib` artifacts.
+
+Every Rust unit gets a stable `-C metadata` hash derived from its crate name,
+profile, target, and feature set. Workspace and cache paths are remapped with
+`--remap-path-prefix` for reproducible artifacts; set `RMAKE_REMAP_PATHS=0` to
+keep absolute paths. Targets with more than ten `--extern` arguments switch to a
+Ninja response file, and `RMAKE_RSP=0` forces direct command lines.
 
 Third-party crates are compiled with `--cap-lints allow`, matching Cargo's
 dependency lint suppression. An explicit `--cap-lints` in

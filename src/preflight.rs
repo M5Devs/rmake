@@ -12,12 +12,6 @@ use crate::parser;
 
 const DEFAULT_EDITION: &str = "2021";
 
-/// Rustc flags for the debug profile.
-const DEBUG_FLAGS: &str = "-C opt-level=0 -C debuginfo=2";
-
-/// Rustc flags for the release profile.
-const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0";
-
 static PREFLIGHT_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// The kind of a compilation target.
@@ -41,6 +35,7 @@ struct PreflightContext<'a> {
     rmakefile: &'a parser::RMakefile,
     edition: &'a str,
     profile_flags: &'a str,
+    release: bool,
     linker: Option<&'a str>,
     target: Option<&'a str>,
     extern_libs: &'a [(String, PathBuf)],
@@ -109,7 +104,7 @@ pub fn preflight_filtered(
         .as_ref()
         .map(|project| project.edition.as_str())
         .unwrap_or(DEFAULT_EDITION);
-    let profile_flags = if release { RELEASE_FLAGS } else { DEBUG_FLAGS };
+    let profile_flags = generator::preflight_profile_flags(release, target);
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "rmake-preflight-{}-{}",
@@ -187,7 +182,8 @@ pub fn preflight_filtered(
         target_set: &target_set,
         rmakefile,
         edition,
-        profile_flags,
+        profile_flags: &profile_flags,
+        release,
         linker,
         target,
         extern_libs,
@@ -435,6 +431,7 @@ fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
             &extern_args,
             &compile_options,
             external,
+            context.release,
             target_linker,
             target,
             host_mode,
@@ -544,6 +541,7 @@ fn run_metadata_check(
     extern_args: &[String],
     compile_options: &[String],
     external: bool,
+    release: bool,
     linker: Option<&str>,
     target: Option<&str>,
     emit_link: bool,
@@ -579,6 +577,30 @@ fn run_metadata_check(
         .arg("--out-dir")
         .arg(out_dir);
     command.arg("--crate-name").arg(crate_name);
+    let metadata_crate_type = if crate_type.is_empty() {
+        if matches!(kind, TargetKind::Test) {
+            "test"
+        } else {
+            "bin"
+        }
+    } else {
+        crate_type
+    };
+    let metadata = generator::metadata_flag(
+        crate_name,
+        metadata_crate_type,
+        target,
+        release,
+        features,
+    );
+    if let Some(value) = metadata.strip_prefix("-C ") {
+        command.arg("-C").arg(value);
+    } else {
+        command.arg(metadata);
+    }
+    for flag in generator::remap_path_flags() {
+        command.arg(flag);
+    }
     for feature in features {
         command.arg("--cfg").arg(format!("feature=\"{feature}\""));
     }
