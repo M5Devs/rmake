@@ -1,73 +1,74 @@
 #!/usr/bin/env python3
-"""Zero-dependency bootstrap for RMake.
-
-Compiles a minimal rmake with rustc, then uses it to build the full release
-binary from the root RMakefile. Pass --test to also compile and run the test
-suite.
 """
-
+Cross-platform bootstrap script for RMake.
+Requires only Python 3 standard library, rustc, and ninja.
+Zero external dependencies.
+"""
 import os
+import sys
 import shutil
 import subprocess
-import sys
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-EXE = ".exe" if os.name == "nt" else ""
+def check_tool(name, install_hint):
+    if not shutil.which(name):
+        print(f"error: '{name}' not found in PATH.", file=sys.stderr)
+        print(f"Please install it:\n{install_hint}", file=sys.stderr)
+        sys.exit(1)
 
-
-def run(command):
-    print("+", " ".join(command))
-    subprocess.run(command, cwd=ROOT, check=True)
-
+def cleanup(files):
+    for f in files:
+        if os.path.exists(f):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
 def main():
-    if shutil.which("rustc") is None:
-        sys.exit("error: rustc not found in PATH")
+    print("==> [RMake Bootstrap] Starting zero-dependency bootstrap...")
 
-    print("==> Bootstrapping rmake with rustc")
-    run(
-        [
-            "rustc",
-            "--edition",
-            "2021",
-            "-D",
-            "warnings",
-            "-C",
-            "debuginfo=0",
-            "src/main.rs",
-            "-o",
-            f"rmake-bootstrap{EXE}",
-        ]
-    )
+    # 1. Early toolchain checks (Fail-Fast)
+    check_tool("rustc", "  Install Rust: https://rustup.rs")
+    check_tool("ninja", (
+        "  - Ubuntu/Debian: sudo apt install ninja-build\n"
+        "  - Arch Linux:    sudo pacman -S ninja\n"
+        "  - macOS:         brew install ninja\n"
+        "  - Windows:       winget install Ninja-build.Ninja (or choco install ninja)"
+    ))
 
-    print("==> Building the full release binary with rmake")
-    run([os.path.join(ROOT, f"rmake-bootstrap{EXE}"), "build", "--release"])
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
+    bootstrap_bin = f"rmake-bootstrap{exe_suffix}"
+    tests_bin = f"rmake-tests{exe_suffix}"
+    final_bin = f"rmake{exe_suffix}"
 
-    full_binary = os.path.join(ROOT, f"rmake{EXE}")
-    if EXE and not os.path.exists(full_binary):
-        fallback = os.path.join(ROOT, "rmake")
-        if os.path.exists(fallback):
-            shutil.copy2(fallback, full_binary)
+    run_tests = "--test" in sys.argv
 
-    if "--test" in sys.argv[1:]:
-        print("==> Compiling and running the test suite")
-        run(
-            [
-                "rustc",
-                "--edition",
-                "2021",
-                "-D",
-                "warnings",
-                "--test",
-                "src/main.rs",
-                "-o",
-                f"rmake-tests{EXE}",
-            ]
+    try:
+        # 2. Build temporary bootstrap compiler
+        print("==> Compiling rmake-bootstrap via rustc...")
+        subprocess.run(
+            ["rustc", "--edition", "2021", "src/main.rs", "-o", bootstrap_bin, "-D", "warnings"],
+            check=True
         )
-        run([os.path.join(ROOT, f"rmake-tests{EXE}")])
 
-    print(f"==> Done: {os.path.join(ROOT, f'rmake{EXE}')}")
+        # 3. Optional test suite run
+        if run_tests:
+            print("==> Compiling and running self-hosted test suite...")
+            subprocess.run(
+                ["rustc", "--test", "--edition", "2021", "src/main.rs", "-o", tests_bin, "-D", "warnings"],
+                check=True
+            )
+            subprocess.run([os.path.join(".", tests_bin)], check=True)
+            print("==> All tests passed successfully!")
 
+        # 4. Use bootstrap binary to build the final production release
+        print("==> Building production rmake via RMakefile...")
+        subprocess.run([os.path.join(".", bootstrap_bin), "build", "--release"], check=True)
+
+        print(f"==> [RMake Bootstrap] Success! Production binary ready: ./{final_bin}")
+
+    finally:
+        # 5. Clean up temporary intermediate binaries
+        cleanup([bootstrap_bin, tests_bin])
 
 if __name__ == "__main__":
     main()
