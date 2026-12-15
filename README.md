@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.8.0" src="https://img.shields.io/badge/version-0.8.0-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.9.0" src="https://img.shields.io/badge/version-0.9.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -491,15 +491,35 @@ live under `libs/`.
 ### Compiler tuning
 
 Release builds use `-C opt-level=3 -C debuginfo=0 -C embed-bitcode=no`.
-WASM release builds also use `-C panic=abort`. Dependency crates compile with
-one LLVM codegen unit each, because Ninja already runs several `rustc`
-processes in parallel; the final executable, test, or `cdylib` uses 16 codegen
-units so LLVM can parallelize inside that crate.
+Release and WASM builds also propagate `-C panic=abort` and
+`-C strip=debuginfo` through every dependency rlib, not just the final link.
+
+Codegen units scale with the crate and the host:
+
+- Small external crates (≤ 15 Rust source files) use one codegen unit each, so
+  Ninja keeps many `rustc` processes in flight without oversubscribing LLVM.
+- Large external crates and local workspace crates use one unit per detected
+  host core (`std::thread::available_parallelism`).
+- The final executable, test, or `cdylib` also uses one unit per core.
 
 Override the codegen-unit count for every crate with
 `RMAKE_CODEGEN_UNITS=<n>`. Set `RMAKE_PANIC_ABORT=0` to keep unwinding in a
-release build. Cache entries include the codegen-unit and panic settings, so
-changing either one invalidates reused `.rlib` artifacts.
+release build, or `RMAKE_STRIP_DEBUGINFO=0` to keep debug sections. Cache
+entries include the codegen-unit, panic, and strip settings, so changing any of
+them invalidates reused `.rlib` artifacts.
+
+Third-party crates are compiled with `--cap-lints allow`, matching Cargo's
+dependency lint suppression. An explicit `--cap-lints` in
+`target_compile_options` wins. Local workspace crates still report every lint.
+
+Root and small local targets also get rustc's incremental cache at
+`build/incremental/<target_name>`. Large local crates skip it so a cold build
+does not pay the incremental-cache setup cost; `RMAKE_INCREMENTAL=0` disables
+incremental mode entirely and `RMAKE_INCREMENTAL_DIR` relocates the cache.
+
+When a fast host linker (`mold`, `ld.lld`, or `lld`) is available, proc-macro
+dylibs are linked with it. Set `RMAKE_HOST_LINKER=<path>` to choose one
+explicitly.
 
 ---
 

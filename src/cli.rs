@@ -18,7 +18,7 @@ use crate::scaffold;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "0.8.0";
+const VERSION: &str = "0.9.0";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",

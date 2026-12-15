@@ -394,6 +394,7 @@ fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
         .find(|linker| linker.target == name.as_str())
         .map(|linker| linker.linker.as_str())
         .or(context.linker);
+    let external = generator::is_external_target(context.rmakefile, name, sources);
     let build_script = crate::build_script::output_for(context.rmakefile, name);
     let edition = context
         .rmakefile
@@ -433,6 +434,7 @@ fn check_target(context: &PreflightContext<'_>, idx: usize) -> Result<()> {
             crate_type,
             &extern_args,
             &compile_options,
+            external,
             target_linker,
             target,
             host_mode,
@@ -541,6 +543,7 @@ fn run_metadata_check(
     crate_type: &str,
     extern_args: &[String],
     compile_options: &[String],
+    external: bool,
     linker: Option<&str>,
     target: Option<&str>,
     emit_link: bool,
@@ -587,6 +590,13 @@ fn run_metadata_check(
     }
     for flag in compile_options {
         command.arg(flag);
+    }
+    if external
+        && !compile_options
+            .iter()
+            .any(|flag| flag == "--cap-lints" || flag.starts_with("--cap-lints="))
+    {
+        command.arg("--cap-lints").arg("allow");
     }
     if let Some(linker_name) = linker {
         command.arg("-C").arg(format!("linker={linker_name}"));

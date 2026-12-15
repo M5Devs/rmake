@@ -257,21 +257,77 @@ generation. For large projects:
 `rustc` flags (e.g., `-A dead_code`, `-D warnings`, `--cfg feature`),
 giving fine-grained control without affecting other targets.
 
+## Ruffle Web Player: Real-World Benchmark (v0.9.0)
+
+Same Ruffle workspace and 4-vCPU host as v0.8, measured with a clean Cargo
+`target/`, a clean RMake build state, and an empty RMake artifact cache. Cargo
+was invoked as `cargo build -p ruffle_web --release --target
+wasm32-unknown-unknown`; RMake as `rmake build --release --target
+wasm32-unknown-unknown`. RMake's wall time includes the `wasm-bindgen` step;
+Cargo's raw time does not.
+
+| Metric | Cargo 1.100.1 | RMake 0.9.0 | Delta |
+|--------|---------------|-------------|-------|
+| Cold build | **2:43.70** (163.70 s) | **2:48.23** (168.23 s) | RMake 1.4% slower full pipeline |
+| Raw `ruffle_web.wasm` link | 2:43.70 s | 2:44.47 s | RMake 0.5% slower |
+| Incremental (`touch web/src/lib.rs`) | 5.50 s | **4.46 s** | **RMake 18.9% faster** |
+| No-op build | — | **0.12 s** | `ninja: no work to do` |
+| Raw module | 18,093,397 B | **17,726,850 B** | **2.03% smaller** |
+| wasm-bindgen module | 15,947,622 B | **15,573,182 B** | **2.35% smaller** |
+| Cold peak RSS | 1,764,536 KiB | 2,537,484 KiB | RMake 44% higher |
+| Cold user CPU | 516.12 s | 502.51 s | RMake 2.6% less |
+
+The cold build is effectively at parity once the extra `wasm-bindgen` stage is
+accounted for, while RMake wins the two measurements that repeat during
+development: incremental rebuilds and artifact size. Both modules pass
+`WebAssembly.validate` and run the bundled SWF in a real browser.
+
+Artifact hashes:
+
+- Cargo raw: `be696f2bad02c2e7c304cd364838b2502dea464b244d73a397d92609d1588492`
+- RMake raw: `b36742f023db061996e70fda4fd98db590dbfb97eb35a656e1e016e927fa7954`
+- Cargo wasm-bindgen: `331df129a1362340504ddaa9ab2acc56f95ff8c4c48f3dc0bfd9bdafcf0d892b`
+- RMake wasm-bindgen: `ea091136006f12691b2f4896f9134f2dfed8cbcddc3a0e3ab26a4a1353c810c5`
+
+### What changed from v0.8
+
+| Change | Effect |
+|--------|--------|
+| One codegen unit for small external crates | Removes LLVM oversubscription on 4 cores |
+| One unit per host core for large/local crates | Keeps intra-crate parallelism where it pays |
+| `--cap-lints allow` on third-party crates | Matches Cargo's dependency lint behavior |
+| `panic=abort` + `strip=debuginfo` propagated to every release rlib | Uniform codegen, smaller final module |
+| Incremental only for root and small local crates | Avoids cold-cache setup cost in large crates |
+| Turbo cache tag includes cgu, panic, and strip | No stale rlib reuse after tuning changes |
+
+The full run log, per-crate timings (`rmake why-slow`), and the live player are
+kept in the workspace. The v0.8 comparison remains below for historical
+context.
+
 ## Ruffle Web Player: Real-World Benchmark (v0.8.0)
 
 Same project and machine as the v0.7 benchmark below, with a clean Cargo
-`target/` and a clean RMake `.rmake/` directory. Host build dependencies now
-use Cargo's `build-override` policy (`-C opt-level=0`), and release builds do
-not enable incremental compilation by default.
+`target/`, a clean RMake build state, and a clean Buck2 `buck-out/`. Host build
+dependencies use Cargo's `build-override` policy (`-C opt-level=0`), and release
+builds do not enable incremental compilation by default.
 
-| Tool | Cold build | `ruffle_web.wasm` |
-|------|------------|-------------------|
-| Cargo 1.100.1 | **162 s** | 18,093,397 B |
-| RMake 0.8.0 | **161 s** | 20,250,547 B |
+| Tool | Cold build | User CPU | Peak RSS | `ruffle_web.wasm` |
+|------|------------|----------|----------|-------------------|
+| Cargo 1.100.1 | **3:42.11** (222.11 s) | 515.96 s | 1,763,928 KiB | 18,093,397 B |
+| RMake 0.8.0 | **3:45.35** (225.35 s) | 523.37 s | 1,758,184 KiB | 20,168,745 B |
+| Buck2 | **7:24.49** (444.49 s) | daemonized | 540 MiB | 21,023,599 B |
 
-The second RMake invocation is a true no-op (`ninja: no work to do.`). The
-remaining size difference comes from the web build's `target-cpu=mvp` flag;
-Cargo's direct build uses the target default.
+RMake is 1.5% slower in wall time, uses slightly less peak memory, and completes
+the same 308-step build. Its raw module is 11.5% larger than Cargo's; the
+wasm-bindgen module is 16,141,515 B versus Cargo's 15,947,622 B. The remaining
+size gap is a final-link difference, not a build failure. The second RMake
+invocation is a true no-op (`ninja: no work to do.`).
+
+Buck2 required repository-specific feature, asset, build-script, toolchain, and
+linker fixups. Its artifact is valid WASM but ~16% larger because Buck's raw
+`cdylib` link path does not reproduce Cargo's release profile end-to-end. See
+`RUFFLE_V0.8.0_SHOWDOWN.md` in the workspace root for the full comparison and
+the Buck2 integration notes.
 
 ### What changed from v0.7
 
@@ -282,6 +338,7 @@ Cargo's direct build uses the target default.
 | `.rmeta` + `.rlib` from one `rustc` | Dependents start as soon as metadata exists |
 | Release incremental off by default | Stable flags between cold and no-op builds |
 | Dirty-only pre-flight | Type-checks only changed crates and their dependents |
+| `target-cpu=mvp` and `panic=abort` propagation | Narrows the raw module gap to Cargo to 11.5% |
 
 ## Ruffle Web Player: Real-World Benchmark (v0.7.0)
 

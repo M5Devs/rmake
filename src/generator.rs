@@ -39,9 +39,15 @@ const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0 -C embed-bitcode=no";
 /// target optimization profile; Cargo's `build-override` keeps them at O0.
 const HOST_FLAGS: &str = "-C opt-level=0 -C debuginfo=0 -C embed-bitcode=no";
 
-/// LLVM codegen units used for every rustc invocation. More units let LLVM
-/// parallelize within a single crate, at the cost of some cross-unit
-/// optimization.
+/// LLVM codegen units used for a small dependency crate. Ninja already
+/// compiles crates in parallel, so one unit per small crate avoids
+/// oversubscribing the CPU with per-crate LLVM workers.
+const SMALL_CRATE_CODEGEN_UNITS: usize = 1;
+
+/// A crate with more source files than this is treated as a bottleneck and
+/// allowed to use all available cores inside LLVM.
+const LARGE_CRATE_SOURCE_FILES: usize = 15;
+
 fn codegen_units_override() -> Option<usize> {
     std::env::var("RMAKE_CODEGEN_UNITS")
         .ok()
@@ -49,16 +55,145 @@ fn codegen_units_override() -> Option<usize> {
         .filter(|units| *units > 0)
 }
 
-/// Codegen units for dependency crates. Ninja already compiles crates in
-/// parallel, so one unit per crate avoids oversubscribing the CPU with
-/// per-crate LLVM workers.
+/// Number of CPUs available to the build.
+pub fn host_cpus() -> usize {
+    std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(4)
+        .max(1)
+}
+
+/// Codegen units for dependency crates. Kept for compatibility with the
+/// global-cache tag and callers that only need the detected value.
 pub fn codegen_units() -> usize {
-    codegen_units_override().unwrap_or_else(|| crate::resources::Resources::detect().codegen_units)
+    codegen_units_override().unwrap_or_else(host_cpus)
+}
+
+/// Codegen units for a large crate or the final binary: one LLVM worker per
+/// host core, so Ninja's cross-crate parallelism stays balanced.
+fn large_codegen_units() -> usize {
+    codegen_units_override().unwrap_or_else(host_cpus)
 }
 
 /// Codegen units for the final binary, where intra-crate parallelism wins.
 fn final_codegen_units() -> usize {
-    codegen_units_override().unwrap_or(16)
+    large_codegen_units()
+}
+
+/// Host proc-macros and build scripts are small; one codegen unit lets Ninja
+/// keep many of them in flight without oversubscribing host cores.
+fn host_codegen_units() -> usize {
+    codegen_units_override().unwrap_or(SMALL_CRATE_CODEGEN_UNITS)
+}
+
+/// Normalize a crate/target name for comparisons (`foo-bar` and `foo_bar`
+/// refer to the same Rust crate).
+fn normalized_crate_name(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+/// Whether a target comes from `fetch_crate`, `fetch_git`, `fetch_url`, or a
+/// registry path. `fetch_local` crates are workspace crates and stay local.
+pub(crate) fn is_external_target(
+    rmakefile: &RMakefile,
+    name: &str,
+    sources: &[String],
+) -> bool {
+    let normalized = normalized_crate_name(name);
+    if rmakefile
+        .fetch_locals
+        .iter()
+        .any(|fetch| normalized_crate_name(&fetch.name) == normalized)
+    {
+        return false;
+    }
+    if rmakefile
+        .fetches
+        .iter()
+        .any(|fetch| normalized_crate_name(&fetch.name) == normalized)
+        || rmakefile
+            .fetch_gits
+            .iter()
+            .any(|fetch| normalized_crate_name(&fetch.name) == normalized)
+        || rmakefile
+            .fetch_urls
+            .iter()
+            .any(|fetch| normalized_crate_name(&fetch.name) == normalized)
+    {
+        return true;
+    }
+    let cache_dir = std::env::var("RMAKE_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            std::path::PathBuf::from(home).join(".rmake").join("cache")
+        });
+    let cache_prefix = cache_dir.to_string_lossy().replace('\\', "/");
+    sources.iter().any(|source| {
+        let text = source.replace('\\', "/");
+        text.contains("/.cargo/registry/")
+            || text.contains("/.cargo/git/")
+            || (!cache_prefix.is_empty() && text.starts_with(&cache_prefix))
+    })
+}
+
+/// Count `.rs` files under a crate's source directory. RMakefiles often list
+/// only `lib.rs`/`main.rs`; module files still affect the codegen workload.
+fn count_rust_files(dir: &Path, depth: usize) -> usize {
+    if depth > 32 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            count += count_rust_files(&path, depth + 1);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Source-file count used by the adaptive codegen heuristic. The declared
+/// source list is the floor; crate roots are scanned so `src/lib.rs` targets
+/// with many modules count correctly.
+fn effective_source_count(sources: &[String]) -> usize {
+    let mut scanned = 0;
+    for source in sources {
+        let path = Path::new(source);
+        let file_name = path.file_name().and_then(|value| value.to_str());
+        if matches!(file_name, Some("lib.rs") | Some("main.rs")) {
+            if let Some(parent) = path.parent() {
+                scanned += count_rust_files(parent, 0);
+            }
+        }
+    }
+    sources.len().max(scanned)
+}
+
+/// Find a fast host linker for proc-macro dylibs. Only `std` is used to scan
+/// `PATH`; the first available candidate wins.
+fn host_linker() -> Option<String> {
+    if let Ok(value) = std::env::var("RMAKE_HOST_LINKER") {
+        if !value.trim().is_empty() {
+            return Some(value);
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    for candidate in ["mold", "ld.lld", "lld"] {
+        let file_name = format!("{candidate}{}", std::env::consts::EXE_SUFFIX);
+        if std::env::split_paths(&path).any(|dir| {
+            let executable = dir.join(&file_name);
+            executable.is_file()
+        }) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
 }
 
 /// Whether the selected profile should compile with `panic=abort`.
@@ -72,6 +207,16 @@ pub fn panic_abort(release: bool, target: Option<&str>) -> bool {
     release || target.is_some_and(|triple| triple.starts_with("wasm32"))
 }
 
+/// Whether debuginfo should be stripped from every artifact in the graph.
+/// Cargo does this for release builds; keeping it uniform avoids debug sections
+/// in dependency rlibs and in the final WASM module.
+pub fn strip_debuginfo(release: bool, target: Option<&str>) -> bool {
+    if let Ok(value) = std::env::var("RMAKE_STRIP_DEBUGINFO") {
+        return value != "0" && !value.eq_ignore_ascii_case("false");
+    }
+    release || target.is_some_and(|triple| triple.starts_with("wasm32"))
+}
+
 /// Cache-key tag covering the global turbo flags so cached rlibs built with a
 /// different codegen-unit or panic strategy are never restored.
 pub fn turbo_cache_tag(release: bool, target: Option<&str>) -> String {
@@ -80,7 +225,12 @@ pub fn turbo_cache_tag(release: bool, target: Option<&str>) -> String {
     } else {
         "unwind"
     };
-    format!("cgu{}-{panic}", codegen_units())
+    let strip = if strip_debuginfo(release, target) {
+        "strip"
+    } else {
+        "keep"
+    };
+    format!("cgu{}-{panic}-{strip}", codegen_units())
 }
 
 /// Generate the contents of a `build.ninja` file from a parsed RMakefile.
@@ -133,13 +283,18 @@ pub fn generate(
     let edition = edition(rmakefile);
     let wasm_target = target.is_some_and(|triple| triple.starts_with("wasm32"));
     let base_profile_flags = if release { RELEASE_FLAGS } else { DEBUG_FLAGS };
-    let host_profile_flags = format!("{HOST_FLAGS} -C codegen-units={}", codegen_units());
+    let mut host_profile_flags = format!("{HOST_FLAGS} -C codegen-units={}", host_codegen_units());
+    if strip_debuginfo(release, target) {
+        host_profile_flags.push_str(" -C strip=debuginfo");
+    }
     let final_flags = format!("{base_profile_flags} -C codegen-units={}", final_codegen_units());
-    let final_profile_flags = if panic_abort(release, target) {
-        format!("{final_flags} -C panic=abort")
-    } else {
-        final_flags
-    };
+    let mut final_profile_flags = final_flags;
+    if panic_abort(release, target) {
+        final_profile_flags.push_str(" -C panic=abort");
+    }
+    if strip_debuginfo(release, target) {
+        final_profile_flags.push_str(" -C strip=debuginfo");
+    }
 
     // Names of C/C++ targets this RMakefile builds. Used to distinguish
     // native archives from pre-built externs discovered in the project root.
@@ -426,13 +581,17 @@ pub fn generate(
             {
                 lib_path_flag.push_str(" -L host");
             }
+            let external = is_external_target(rmakefile, &library.name, &library.sources);
             let artifact_flags = artifact_profile_flags(
                 base_profile_flags,
                 &schedule,
                 &library.name,
+                &library.sources,
+                external,
                 release,
                 target,
             );
+            let compile_options = compile_options_for(&library.name, rmakefile);
             let mut flags: Vec<String> = vec![
                 format!("--edition {}", target_edition(rmakefile, &library.name, edition)),
                 artifact_flags,
@@ -445,7 +604,10 @@ pub fn generate(
             if let Some(target_flag) = rustc_target_flag(target, &library.name, &HashSet::new()) {
                 flags.push(target_flag);
             }
-            flags.extend(compile_options_for(&library.name, rmakefile));
+            flags.extend(compile_options.iter().cloned());
+            if let Some(flag) = cap_lints_flag(external, &compile_options) {
+                flags.push(flag.to_string());
+            }
             let native_lib_flags = native_lib_flags_for(
                 &library.name,
                 &link_deps,
@@ -459,7 +621,11 @@ pub fn generate(
             if let Some(build_script) = build_script {
                 flags.extend(build_script.rustc_flags());
             }
-            if let Some(flag) = incremental_flag(&library.name, &library.sources, "target", release) {
+            let root = rmakefile
+                .project
+                .as_ref()
+                .is_some_and(|project| normalized_crate_name(&project.name) == normalized_crate_name(&library.name));
+            if let Some(flag) = incremental_flag(&library.name, &library.sources, external, root) {
                 flags.push(flag);
             }
             let flags_str = flags.join(" ").trim().to_string();
@@ -526,6 +692,8 @@ pub fn generate(
             let extern_flags =
                 extern_flags(&library.name, &rust_deps, extern_outputs, &aliases, &crate_names);
             let lib_path_flag = lib_path_flags(&rust_deps, extern_outputs);
+            let external = is_external_target(rmakefile, &library.name, &library.sources);
+            let compile_options = compile_options_for(&library.name, rmakefile);
             let mut flags: Vec<String> = vec![
                 format!("--edition {}", target_edition(rmakefile, &library.name, edition)),
                 host_profile_flags.clone(),
@@ -538,7 +706,17 @@ pub fn generate(
             if library.crate_type == "proc-macro" {
                 flags.push("--extern proc_macro".to_string());
             }
-            flags.extend(compile_options_for(&library.name, rmakefile));
+            flags.extend(compile_options.iter().cloned());
+            if let Some(flag) = cap_lints_flag(external, &compile_options) {
+                flags.push(flag.to_string());
+            }
+            if library.crate_type == "proc-macro" {
+                if let Some(linker_name) = host_linker() {
+                    if !compile_options.iter().any(|flag| flag.starts_with("-C linker=")) {
+                        flags.push(format!("-C linker={linker_name}"));
+                    }
+                }
+            }
             let native_lib_flags = native_lib_flags_for(
                 &library.name,
                 &link_deps,
@@ -551,9 +729,6 @@ pub fn generate(
             }
             if let Some(build_script) = build_script {
                 flags.extend(build_script.rustc_flags());
-            }
-            if let Some(flag) = incremental_flag(&library.name, &library.sources, "host", release) {
-                flags.push(flag);
             }
             let flags_str = flags.join(" ").trim().to_string();
             if is_rlib {
@@ -647,7 +822,7 @@ pub fn generate(
         if let Some(build_script) = build_script {
             flags.extend(build_script.rustc_flags());
         }
-        if let Some(flag) = incremental_flag(&executable.name, &executable.sources, "target", release) {
+        if let Some(flag) = incremental_flag(&executable.name, &executable.sources, false, true) {
             flags.push(flag);
         }
         let flags_str = flags.join(" ").trim().to_string();
@@ -724,7 +899,7 @@ pub fn generate(
         if let Some(build_script) = build_script {
             flags.extend(build_script.rustc_flags());
         }
-        if let Some(flag) = incremental_flag(&test.name, &test.sources, "target", release) {
+        if let Some(flag) = incremental_flag(&test.name, &test.sources, false, true) {
             flags.push(flag);
         }
         let flags_str = flags.join(" ").trim().to_string();
@@ -845,22 +1020,32 @@ fn metadata_output(library: &crate::parser::RustLibrary, host: bool) -> String {
 }
 
 
-/// Codegen units for a dependency crate. Large crates with many dependents
-/// sit on the critical path, so let LLVM use idle cores there.
-fn dynamic_codegen_units(schedule: &crate::scheduler::Schedule, name: &str) -> usize {
+/// Adaptive codegen units for a crate.
+///
+/// Small external crates use one unit so Ninja can run many of them at once.
+/// Large crates and local workspace crates use all available cores so LLVM can
+/// parallelize a single long-running compilation.
+fn dynamic_codegen_units(
+    schedule: &crate::scheduler::Schedule,
+    name: &str,
+    sources: &[String],
+    external: bool,
+) -> usize {
     if let Some(units) = codegen_units_override() {
         return units;
     }
-    let Some(node) = schedule.node(name) else {
-        return codegen_units();
-    };
-    if node.transitive_dependents >= 6
-        || node.source_bytes >= 512 * 1024
-        || schedule.weight(name) >= 6_000_000
-    {
-        crate::resources::Resources::detect().codegen_units
+    if !external {
+        return large_codegen_units();
+    }
+    let declared = schedule
+        .node(name)
+        .map(|node| node.source_count)
+        .unwrap_or_default();
+    let source_count = effective_source_count(sources).max(declared);
+    if source_count > LARGE_CRATE_SOURCE_FILES {
+        large_codegen_units()
     } else {
-        codegen_units()
+        SMALL_CRATE_CODEGEN_UNITS
     }
 }
 
@@ -868,31 +1053,47 @@ fn artifact_profile_flags(
     base: &str,
     schedule: &crate::scheduler::Schedule,
     name: &str,
+    sources: &[String],
+    external: bool,
     release: bool,
     target: Option<&str>,
 ) -> String {
     let mut flags = format!(
         "{base} -C codegen-units={}",
-        dynamic_codegen_units(schedule, name)
+        dynamic_codegen_units(schedule, name, sources, external)
     );
     if panic_abort(release, target) {
         flags.push_str(" -C panic=abort");
     }
+    if strip_debuginfo(release, target) {
+        flags.push_str(" -C strip=debuginfo");
+    }
     flags
 }
 
-/// Enable rustc's native incremental cache for workspace crates. Fetched
-/// dependency sources live under the RMake cache and are left out.
+/// Cargo compiles third-party dependencies with `--cap-lints allow`. Apply the
+/// same cap automatically to fetched crates, but never to local workspace
+/// crates. An explicit `--cap-lints` in `target_compile_options` wins.
+fn cap_lints_flag(external: bool, compile_options: &[String]) -> Option<&'static str> {
+    if external && !compile_options.iter().any(|flag| flag == "--cap-lints" || flag.starts_with("--cap-lints=")) {
+        Some("--cap-lints allow")
+    } else {
+        None
+    }
+}
+
+/// Enable rustc's native incremental cache for local workspace crates.
+/// Fetched dependency sources live under the RMake cache and are left out.
 fn incremental_flag(
     name: &str,
     sources: &[String],
-    phase: &str,
-    release: bool,
+    external: bool,
+    root: bool,
 ) -> Option<String> {
-    let opt_in = std::env::var("RMAKE_INCREMENTAL")
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if release && !opt_in {
+    if external {
+        return None;
+    }
+    if !root && effective_source_count(sources) > LARGE_CRATE_SOURCE_FILES {
         return None;
     }
     if std::env::var("RMAKE_INCREMENTAL")
@@ -901,26 +1102,12 @@ fn incremental_flag(
     {
         return None;
     }
-    let cache_dir = std::env::var("RMAKE_CACHE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            std::path::PathBuf::from(home).join(".rmake").join("cache")
-        });
-    if sources.is_empty()
-        || sources.iter().any(|source| {
-            let path = Path::new(source);
-            let text = path.to_string_lossy();
-            path.starts_with(&cache_dir)
-                || text.contains("/.cargo/registry/")
-                || text.contains("/.cargo/git/")
-        })
-    {
+    if sources.is_empty() {
         return None;
     }
     let base = std::env::var("RMAKE_INCREMENTAL_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(".rmake/incremental"));
+        .unwrap_or_else(|_| std::path::PathBuf::from("build/incremental"));
     let safe_name: String = name
         .chars()
         .map(|character| {
@@ -931,7 +1118,7 @@ fn incremental_flag(
             }
         })
         .collect();
-    let dir = base.join(format!("{safe_name}-{phase}"));
+    let dir = base.join(safe_name);
     Some(format!("-C incremental={}", dir.display()))
 }
 
@@ -2195,5 +2382,108 @@ mod tests {
             .is_file());
         assert!(dir.join("libmy_app.so").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn flags_for(ninja: &str, target: &str) -> String {
+        let marker = format!("build {target}");
+        let mut lines = ninja.lines();
+        while let Some(line) = lines.next() {
+            if line.starts_with(&marker) {
+                for line in lines.by_ref() {
+                    if let Some(flags) = line.strip_prefix("  rustc_flags = ") {
+                        return flags.to_string();
+                    }
+                    if line.starts_with("build ") {
+                        break;
+                    }
+                }
+            }
+        }
+        panic!("no rustc_flags for {target} in:\n{ninja}");
+    }
+
+    fn adaptive_makefile() -> RMakefile {
+        let mut makefile = empty_makefile();
+        makefile.executables.clear();
+        makefile.fetches = vec![
+            crate::parser::FetchCrate {
+                name: "small_dep".into(),
+                version: "1.0.0".into(),
+            },
+            crate::parser::FetchCrate {
+                name: "large_dep".into(),
+                version: "1.0.0".into(),
+            },
+        ];
+        makefile.libraries = vec![
+            crate::parser::RustLibrary {
+                name: "small_dep".into(),
+                sources: (0..3).map(|index| format!("deps/small/{index}.rs")).collect(),
+                crate_type: "rlib".into(),
+            },
+            crate::parser::RustLibrary {
+                name: "large_dep".into(),
+                sources: (0..16)
+                    .map(|index| format!("deps/large/{index}.rs"))
+                    .collect(),
+                crate_type: "rlib".into(),
+            },
+            crate::parser::RustLibrary {
+                name: "local_lib".into(),
+                sources: (0..3).map(|index| format!("src/{index}.rs")).collect(),
+                crate_type: "rlib".into(),
+            },
+        ];
+        makefile
+    }
+
+    #[test]
+    fn adaptive_codegen_units_scale_for_external_and_local_crates() {
+        let makefile = adaptive_makefile();
+        let ninja = generate(&makefile, true, None, Some("wasm32-unknown-unknown")).unwrap();
+        assert!(flags_for(&ninja, "libsmall_dep.rlib").contains("-C codegen-units=1"));
+        assert!(flags_for(&ninja, "liblarge_dep.rlib").contains(&format!(
+            "-C codegen-units={}",
+            large_codegen_units()
+        )));
+        assert!(flags_for(&ninja, "liblocal_lib.rlib").contains(&format!(
+            "-C codegen-units={}",
+            large_codegen_units()
+        )));
+    }
+
+    #[test]
+    fn external_crates_get_cap_lints_and_local_crates_do_not() {
+        let makefile = adaptive_makefile();
+        let ninja = generate(&makefile, true, None, Some("wasm32-unknown-unknown")).unwrap();
+        assert!(flags_for(&ninja, "libsmall_dep.rlib").contains("--cap-lints allow"));
+        assert!(flags_for(&ninja, "liblarge_dep.rlib").contains("--cap-lints allow"));
+        assert!(!flags_for(&ninja, "liblocal_lib.rlib").contains("--cap-lints"));
+    }
+
+    #[test]
+    fn release_wasm_propagates_panic_abort_strip_and_incremental() {
+        let makefile = adaptive_makefile();
+        let ninja = generate(&makefile, true, None, Some("wasm32-unknown-unknown")).unwrap();
+        for target in ["libsmall_dep.rlib", "liblarge_dep.rlib", "liblocal_lib.rlib"] {
+            let flags = flags_for(&ninja, target);
+            assert!(flags.contains("-C panic=abort"), "{target}: {flags}");
+            assert!(flags.contains("-C strip=debuginfo"), "{target}: {flags}");
+        }
+        let local = flags_for(&ninja, "liblocal_lib.rlib");
+        assert!(local.contains("-C incremental=build/incremental/local_lib"));
+        assert!(!flags_for(&ninja, "libsmall_dep.rlib").contains("-C incremental="));
+    }
+
+    #[test]
+    fn explicit_cap_lints_is_not_duplicated() {
+        let mut makefile = adaptive_makefile();
+        makefile.compile_options.push(crate::parser::CompileOptions {
+            target: "small_dep".into(),
+            flags: vec!["--cap-lints".into(), "allow".into()],
+        });
+        let ninja = generate(&makefile, true, None, Some("wasm32-unknown-unknown")).unwrap();
+        let flags = flags_for(&ninja, "libsmall_dep.rlib");
+        assert_eq!(flags.matches("--cap-lints").count(), 1, "{flags}");
     }
 }
