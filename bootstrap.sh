@@ -35,16 +35,17 @@ fi
 echo "==> Compiling rmake-bootstrap via rustc..."
 rustc --edition 2021 src/main.rs -o rmake-bootstrap -D warnings
 
-# 3. Optional test suite run
+# 3. Use bootstrap binary to build the final production release
+echo "==> Building production rmake via RMakefile..."
+./rmake-bootstrap build --release
+
+# 4. Optional test suite run. CLI integration tests invoke ./rmake, so the
+# production binary must exist before the test suite starts.
 if [ "$RUN_TESTS" = true ]; then
     echo "==> Compiling and running self-hosted test suite..."
     rustc --test --edition 2021 src/main.rs -o rmake-tests -D warnings
     ./rmake-tests
     echo "==> All tests passed successfully!"
 fi
-
-# 4. Use bootstrap binary to build the final production release
-echo "==> Building production rmake via RMakefile..."
-./rmake-bootstrap build --release
 
 echo "==> [RMake Bootstrap] Success! Production binary ready: ./rmake"

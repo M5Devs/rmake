@@ -50,7 +50,12 @@ def main():
             check=True
         )
 
-        # 3. Optional test suite run
+        # 3. Use bootstrap binary to build the final production release
+        print("==> Building production rmake via RMakefile...")
+        subprocess.run([os.path.join(".", bootstrap_bin), "build", "--release"], check=True)
+
+        # 4. Optional test suite run. CLI integration tests invoke ./rmake, so
+        # the production binary must exist before the test suite starts.
         if run_tests:
             print("==> Compiling and running self-hosted test suite...")
             subprocess.run(
@@ -59,10 +64,6 @@ def main():
             )
             subprocess.run([os.path.join(".", tests_bin)], check=True)
             print("==> All tests passed successfully!")
-
-        # 4. Use bootstrap binary to build the final production release
-        print("==> Building production rmake via RMakefile...")
-        subprocess.run([os.path.join(".", bootstrap_bin), "build", "--release"], check=True)
 
         print(f"==> [RMake Bootstrap] Success! Production binary ready: ./{final_bin}")
 
