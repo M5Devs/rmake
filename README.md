@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 1.0.1" src="https://img.shields.io/badge/version-1.0.1-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>

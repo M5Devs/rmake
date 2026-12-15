@@ -2,7 +2,7 @@
   "name": "rmake",
   "displayName": "RMake - Modern Build System for Rust",
   "description": "Syntax highlighting and language support for RMake build files.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": "m5dev",
   "license": "LGPL-3.0",
   "icon": "icon.png",
