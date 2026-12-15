@@ -632,7 +632,7 @@ pub fn generate(
 
         // Compile each source to an object file.
         for (src, obj) in c_lib.sources.iter().zip(object_files.iter()) {
-            writeln!(out, "build {}: cc {}", obj, src)?;
+            writeln!(out, "build {}: cc {}", ninja_escape(obj), ninja_escape(src))?;
             if !cflags_str.is_empty() {
                 writeln!(out, "  {}", cflags_str)?;
             }
@@ -641,8 +641,7 @@ pub fn generate(
 
         // Archive object files into a static library.
         let archive_name = format!("lib{}.a", c_lib.name);
-        let objs_str = object_files.join(" ");
-        writeln!(out, "build {}: ar {}", archive_name, objs_str)?;
+        writeln!(out, "build {}: ar {}", archive_name, ninja_paths(&object_files))?;
         out.push('\n');
     }
 
@@ -674,7 +673,7 @@ pub fn generate(
 
         // Compile each source to an object file.
         for (src, obj) in cpp_lib.sources.iter().zip(object_files.iter()) {
-            writeln!(out, "build {}: cxx {}", obj, src)?;
+            writeln!(out, "build {}: cxx {}", ninja_escape(obj), ninja_escape(src))?;
             if !cxxflags_str.is_empty() {
                 writeln!(out, "  {}", cxxflags_str)?;
             }
@@ -683,8 +682,7 @@ pub fn generate(
 
         // Archive object files into a static library.
         let archive_name = format!("lib{}.a", cpp_lib.name);
-        let objs_str = object_files.join(" ");
-        writeln!(out, "build {}: ar {}", archive_name, objs_str)?;
+        writeln!(out, "build {}: ar {}", archive_name, ninja_paths(&object_files))?;
         out.push('\n');
     }
 
@@ -811,7 +809,7 @@ pub fn generate(
                     output,
                     rmeta,
                     if use_rsp { "rustc_lib_rsp" } else { "rustc_lib" },
-                    library.sources.join(" "),
+                    ninja_paths(&library.sources),
                     implicit
                 )?;
                 writeln!(out, "  rlib = {output}")?;
@@ -822,7 +820,7 @@ pub fn generate(
                     "build {}: {} {}{}",
                     output,
                     if use_rsp { "rustc_rsp" } else { "rustc" },
-                    library.sources.join(" "),
+                    ninja_paths(&library.sources),
                     implicit
                 )?;
             }
@@ -923,7 +921,7 @@ pub fn generate(
                     output,
                     rmeta,
                     if use_rsp { "rustc_lib_rsp" } else { "rustc_lib" },
-                    library.sources.join(" "),
+                    ninja_paths(&library.sources),
                     implicit
                 )?;
                 writeln!(out, "  rlib = {output}")?;
@@ -934,7 +932,7 @@ pub fn generate(
                     "build {}: {} {}{}",
                     output,
                     if use_rsp { "rustc_rsp" } else { "rustc" },
-                    library.sources.join(" "),
+                    ninja_paths(&library.sources),
                     implicit
                 )?;
             }
@@ -1026,7 +1024,7 @@ pub fn generate(
             "build {}: {} {}{}",
             executable.name,
             if use_rsp { "rustc_rsp" } else { "rustc" },
-            executable.sources.join(" "),
+            ninja_paths(&executable.sources),
             implicit
         )?;
         writeln!(out, "  sources = {}", executable.sources.join(" "))?;
@@ -1113,7 +1111,7 @@ pub fn generate(
             "build {}: {} {}{}",
             test.name,
             if use_rsp { "rustc_test_rsp" } else { "rustc_test" },
-            test.sources.join(" "),
+            ninja_paths(&test.sources),
             implicit
         )?;
         writeln!(out, "  sources = {}", test.sources.join(" "))?;
@@ -1735,6 +1733,24 @@ fn build_script_inputs(
     inputs
 }
 
+/// Escape a path for Ninja's build-line grammar. Windows drive letters and
+/// verbatim paths contain `:`, which Ninja otherwise treats as the rule
+/// separator.
+fn ninja_escape(path: &str) -> String {
+    path.replace('$', "$$")
+        .replace(' ', "$ ")
+        .replace(':', "$:")
+        .replace('\n', "$0x0a")
+}
+
+fn ninja_paths(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|path| ninja_escape(path))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Ninja implicit inputs: build-script outputs plus dependency artifacts.
 /// Implicit inputs dirty the output when they change but are not passed to
 /// rustc through `$in`.
@@ -1761,7 +1777,7 @@ fn implicit_inputs(
     if inputs.is_empty() {
         String::new()
     } else {
-        format!(" | {}", inputs.join(" "))
+        format!(" | {}", ninja_paths(&inputs))
     }
 }
 
@@ -1896,6 +1912,14 @@ mod tests {
             "rustc_flags = --edition 2021 -C opt-level=0 -C debuginfo=2 -C embed-bitcode=no -C codegen-units="
         ));
         assert!(ninja.contains("default hello"));
+    }
+
+    #[test]
+    fn ninja_escape_protects_drive_letters_and_spaces() {
+        assert_eq!(
+            ninja_escape(r"\\?\C:\work\my file.rs"),
+            r"\\?\C$:\work\my$ file.rs"
+        );
     }
 
     #[test]
