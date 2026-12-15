@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::build_script;
 use crate::cache;
@@ -886,6 +886,58 @@ fn library_restore_order(
     order
 }
 
+/// Refresh output timestamps after ninja so a later incremental run does not
+/// see a `.rmeta` older than a dependency `.rlib`. Ninja compares every output
+/// against every input; rustc may write `.rmeta` before the dependency `.rlib`
+/// it was linked against. Touching in dependency order preserves the same
+/// invariant as cache restoration.
+fn touch_build_outputs(
+    rmakefile: &parser::RMakefile,
+    keys: &[LibraryCacheKey],
+    target: Option<&str>,
+) {
+    let mut stamp = SystemTime::now();
+    let mut advance = || {
+        let current = stamp;
+        stamp += Duration::from_millis(1);
+        current
+    };
+    for index in library_restore_order(rmakefile, keys) {
+        let Some(library) = rmakefile
+            .libraries
+            .iter()
+            .find(|library| library.name == keys[index].name)
+        else {
+            continue;
+        };
+        for path in [
+            library_artifact(library, target, false),
+            library_artifact(library, target, true),
+            PathBuf::from(generator::metadata_output(library, false)),
+            PathBuf::from(generator::metadata_output(library, true)),
+        ] {
+            touch_path(&path, advance());
+        }
+    }
+    for library in &rmakefile.libraries {
+        if library.crate_type == "cdylib" {
+            touch_path(&library_artifact(library, target, false), advance());
+        }
+    }
+    for executable in &rmakefile.executables {
+        touch_path(Path::new(&executable.name), advance());
+    }
+    for test in &rmakefile.tests {
+        touch_path(Path::new(&test.name), advance());
+    }
+}
+
+fn touch_path(path: &Path, time: SystemTime) {
+    if let Ok(file) = fs::OpenOptions::new().append(true).open(path) {
+        let _ = file.set_modified(time);
+    }
+}
+
 /// Store freshly built rlibs after ninja runs. Libraries that were not part of
 /// this build are simply absent and are skipped.
 fn store_cached_libraries(keys: &[LibraryCacheKey]) -> Result<()> {
@@ -1098,6 +1150,8 @@ fn run_build(
     let ninja = generator::generate(&rmakefile, release, linker, target)?;
     std::fs::write(NINJA_FILE, ninja)?;
     executor::execute(NINJA_FILE)?;
+    touch_build_outputs(&rmakefile, &keys, target);
+    executor::restat(NINJA_FILE)?;
     store_cached_libraries(&keys)?;
     Ok(())
 }
@@ -1166,6 +1220,8 @@ fn run_test(
         .map(|test| test.name.clone())
         .collect();
     executor::execute_targets(NINJA_FILE, &test_names)?;
+    touch_build_outputs(&rmakefile, &keys, target);
+    executor::restat(NINJA_FILE)?;
     store_cached_libraries(&keys)?;
 
     if no_run {
