@@ -7,18 +7,18 @@ use crate::error::Result;
 use crate::parser::RMakefile;
 
 const RUSTC_RULE: &str =
-    "rule rustc\n  command = env $rustc_env rustc $rustc_flags -o $out $sources\n  description = RUSTC $out\n";
+    "rule rustc\n  command = env $rustc_env rustc $rustc_flags -o $out $sources && touch $out\n  description = RUSTC $out\n";
 
-const RUSTC_LIB_RULE: &str = "rule rustc_lib\n  command = env $rustc_env rustc $rustc_flags --emit=metadata=$rmeta,link -o $rlib $sources\n  description = RUSTC $out\n";
+const RUSTC_LIB_RULE: &str = "rule rustc_lib\n  command = env $rustc_env rustc $rustc_flags --emit=metadata=$rmeta,link -o $rlib $sources && touch $rlib $rmeta\n  description = RUSTC $out\n";
 
 const RUSTC_TEST_RULE: &str = "rule rustc_test\n  command = env $rustc_env rustc --test $rustc_flags -o $out $sources\n  description = TEST $out\n";
 
 /// Ninja response-file variants. Rustc reads one argument per line from an
 /// `@file`, so the sentinel-separated content is converted to newlines by the
 /// POSIX `tr` builtin before rustc runs.
-const RUSTC_RSP_RULE: &str = "rule rustc_rsp\n  command = tr '\\037' '\\n' < $rspfile > $rsp_args && env $rustc_env rustc @$rsp_args -o $out $sources && rm -f $rsp_args\n  rspfile = $rspfile_path\n  rspfile_content = $rustc_rsp_flags\n  description = RUSTC $out\n";
+const RUSTC_RSP_RULE: &str = "rule rustc_rsp\n  command = tr '\\037' '\\n' < $rspfile > $rsp_args && env $rustc_env rustc @$rsp_args -o $out $sources && touch $out && rm -f $rsp_args\n  rspfile = $rspfile_path\n  rspfile_content = $rustc_rsp_flags\n  description = RUSTC $out\n";
 
-const RUSTC_LIB_RSP_RULE: &str = "rule rustc_lib_rsp\n  command = tr '\\037' '\\n' < $rspfile > $rsp_args && env $rustc_env rustc @$rsp_args --emit=metadata=$rmeta,link -o $rlib $sources && rm -f $rsp_args\n  rspfile = $rspfile_path\n  rspfile_content = $rustc_rsp_flags\n  description = RUSTC $out\n";
+const RUSTC_LIB_RSP_RULE: &str = "rule rustc_lib_rsp\n  command = tr '\\037' '\\n' < $rspfile > $rsp_args && env $rustc_env rustc @$rsp_args --emit=metadata=$rmeta,link -o $rlib $sources && touch $rlib $rmeta && rm -f $rsp_args\n  rspfile = $rspfile_path\n  rspfile_content = $rustc_rsp_flags\n  description = RUSTC $out\n";
 
 const RUSTC_TEST_RSP_RULE: &str = "rule rustc_test_rsp\n  command = tr '\\037' '\\n' < $rspfile > $rsp_args && env $rustc_env rustc --test @$rsp_args -o $out $sources && rm -f $rsp_args\n  rspfile = $rspfile_path\n  rspfile_content = $rustc_rsp_flags\n  description = TEST $out\n";
 
@@ -1789,7 +1789,10 @@ fn rustc_env(
 ) -> String {
     let mut assignments = Vec::new();
     if let Some(build_script) = build_script {
-        assignments.push(format!("OUT_DIR={}", shell_quote(&build_script.out_dir)));
+        assignments.push(format!(
+            "OUT_DIR={}",
+            shell_quote(&crate::build_script::absolute_out_dir(&build_script.out_dir))
+        ));
         for (name, value) in &build_script.env {
             assignments.push(format!("{name}={}", shell_quote(value)));
         }

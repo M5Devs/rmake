@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use crate::build_script;
 use crate::cache;
@@ -799,16 +800,90 @@ fn library_cache_keys(
 /// Restore cached rlibs before ninja runs so unchanged libraries are skipped.
 /// A metadata hit with an existing artifact is left alone; copying it would
 /// refresh its mtime and dirty every dependent.
-fn restore_cached_libraries(keys: &[LibraryCacheKey]) -> Result<()> {
+///
+/// Restores happen in topological order with strictly increasing timestamps.
+/// For every dependency edge `A -> B`, `mtime(A) <= mtime(B)`, which is what
+/// ninja's implicit dependency checks require.
+fn restore_cached_libraries(rmakefile: &parser::RMakefile, keys: &[LibraryCacheKey]) -> Result<()> {
     let cache = cache::Cache::new()?;
-    for key in keys {
+    let base = SystemTime::now();
+    for (sequence, index) in library_restore_order(rmakefile, keys)
+        .into_iter()
+        .enumerate()
+    {
+        let key = &keys[index];
         let output = format!("lib{}.rlib", key.name);
         if key.source == cache::CompileKeySource::Metadata && Path::new(&output).is_file() {
             continue;
         }
-        cache.restore_library(&key.name, &key.hash, Path::new(&output))?;
+        let modified = cache::restore_timestamp(base, sequence);
+        cache.restore_library_with_mtime(
+            &key.name,
+            &key.hash,
+            Path::new(&output),
+            modified,
+        )?;
     }
     Ok(())
+}
+
+/// Return cache-key indices in dependency-first order.
+///
+/// Libraries not mentioned in any `target_link_crates` edge are emitted in
+/// stable name order. Cycles (which RMake rejects elsewhere) are appended in
+/// stable order so restoration still makes progress.
+fn library_restore_order(
+    rmakefile: &parser::RMakefile,
+    keys: &[LibraryCacheKey],
+) -> Vec<usize> {
+    let index_by_name: HashMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.name.as_str(), index))
+        .collect();
+    let mut indegree = vec![0usize; keys.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); keys.len()];
+    for link in &rmakefile.links {
+        let Some(&target) = index_by_name.get(link.target.as_str()) else {
+            continue;
+        };
+        for dependency in &link.dependencies {
+            let Some(&dependency) = index_by_name.get(dependency.as_str()) else {
+                continue;
+            };
+            if dependency == target {
+                continue;
+            }
+            if !dependents[dependency].contains(&target) {
+                dependents[dependency].push(target);
+                indegree[target] += 1;
+            }
+        }
+    }
+
+    let mut ready: Vec<usize> = (0..keys.len()).filter(|&i| indegree[i] == 0).collect();
+    ready.sort_by(|left, right| keys[*left].name.cmp(&keys[*right].name));
+    let mut order = Vec::with_capacity(keys.len());
+    while !ready.is_empty() {
+        let index = ready.remove(0);
+        order.push(index);
+        for &dependent in &dependents[index] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.push(dependent);
+            }
+        }
+        ready.sort_by(|left, right| keys[*left].name.cmp(&keys[*right].name));
+    }
+
+    if order.len() != keys.len() {
+        let mut remaining: Vec<usize> = (0..keys.len())
+            .filter(|index| !order.contains(index))
+            .collect();
+        remaining.sort_by(|left, right| keys[*left].name.cmp(&keys[*right].name));
+        order.extend(remaining);
+    }
+    order
 }
 
 /// Store freshly built rlibs after ninja runs. Libraries that were not part of
@@ -1000,7 +1075,7 @@ fn run_build(
     let edition = edition_of(&rmakefile);
     let profile = cache_profile(release, target);
     let keys = library_cache_keys(&rmakefile, edition, &profile)?;
-    restore_cached_libraries(&keys)?;
+    restore_cached_libraries(&rmakefile, &keys)?;
 
     if !skip_preflight {
         let plan = dirty_plan(&rmakefile, target, &keys)?;
@@ -1081,7 +1156,7 @@ fn run_test(
     let edition = edition_of(&rmakefile);
     let profile = cache_profile(release, target);
     let keys = library_cache_keys(&rmakefile, edition, &profile)?;
-    restore_cached_libraries(&keys)?;
+    restore_cached_libraries(&rmakefile, &keys)?;
 
     let ninja = generator::generate(&rmakefile, release, linker, target)?;
     std::fs::write(NINJA_FILE, ninja)?;
@@ -1230,6 +1305,45 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn orders_cached_restores_dependencies_first() {
+        let makefile = parser::RMakefile {
+            links: vec![
+                parser::LinkCrates {
+                    target: "app".into(),
+                    dependencies: vec!["middle".into()],
+                },
+                parser::LinkCrates {
+                    target: "middle".into(),
+                    dependencies: vec!["base".into()],
+                },
+            ],
+            ..parser::RMakefile::default()
+        };
+        let keys = vec![
+            LibraryCacheKey {
+                name: "app".into(),
+                hash: "a".into(),
+                source: cache::CompileKeySource::Metadata,
+            },
+            LibraryCacheKey {
+                name: "middle".into(),
+                hash: "b".into(),
+                source: cache::CompileKeySource::Metadata,
+            },
+            LibraryCacheKey {
+                name: "base".into(),
+                hash: "c".into(),
+                source: cache::CompileKeySource::Metadata,
+            },
+        ];
+        let names: Vec<&str> = library_restore_order(&makefile, &keys)
+            .into_iter()
+            .map(|index| keys[index].name.as_str())
+            .collect();
+        assert_eq!(names, vec!["base", "middle", "app"]);
     }
 
     #[test]

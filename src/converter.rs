@@ -1227,6 +1227,20 @@ impl MetadataGraph {
         })
     }
 
+    fn has_build_dependencies(&self, package_id: &str) -> bool {
+        self.nodes
+            .iter()
+            .find(|node| node.id == package_id)
+            .is_some_and(|node| {
+                node.deps.iter().any(|dep| {
+                    dep.kinds
+                        .iter()
+                        .flatten()
+                        .any(|kind| kind == "build")
+                })
+            })
+    }
+
     fn verify_lockfile(&self, lockfile: &crate::lockfile::Lockfile) -> Result<()> {
         for package in &self.packages {
             if package.source.is_none() {
@@ -1397,28 +1411,27 @@ impl MetadataGraph {
 
             if let Some(script) = self.build_scripts.get(&package.id) {
                 let relative_script = relative_path(dir, Path::new(script));
-                if package.id == self.root {
+                if self.has_build_dependencies(&package.id) {
+                    // RMake does not yet model Cargo build-dependency edges.
+                    // Materialize this script's already-generated OUT_DIR
+                    // into the project's build tree so the RMakefile never
+                    // points at Cargo's target/ directory.
                     if let Some(build_output) = find_cargo_build_output(
                         dir,
                         target,
-                        false,
+                        self.host_set.contains(&package.id),
                         &package.name,
                     ) {
-                        output.push_str(&render_build_output(&target_id, &build_output));
+                        output.push_str(&render_build_output(&target_id, &build_output, dir)?);
                     } else {
                         output.push_str(&format!(
                             "target_build_script({target_id} SOURCES {relative_script})\n"
                         ));
                     }
-                } else if let Some(build_output) =
-                    find_cargo_build_output(dir, target, self.host_set.contains(&package.id), &package.name)
-                {
-                    output.push_str(&render_build_output(&target_id, &build_output));
                 } else {
-                    // A build script that produced no Cargo directives only
-                    // needs an OUT_DIR; replaying an empty output avoids
-                    // compiling build-dependencies that RMake does not model.
-                    output.push_str(&format!("target_build_output({target_id})\n"));
+                    output.push_str(&format!(
+                        "target_build_script({target_id} SOURCES {relative_script})\n"
+                    ));
                 }
             }
             output.push('\n');
@@ -1746,15 +1759,33 @@ fn cargo_target_root(start: &Path) -> std::path::PathBuf {
     start.to_path_buf()
 }
 
-fn render_build_output(target: &str, output: &CargoBuildOutput) -> String {
-    let mut rendered = format!("target_build_output({target}");
+fn render_build_output(
+    target: &str,
+    output: &CargoBuildOutput,
+    project_dir: &Path,
+) -> Result<String> {
+    let relative_out = std::path::PathBuf::from("build")
+        .join("out_dirs")
+        .join(sanitize_target_name(target));
+    let local_out = project_dir.join(&relative_out);
     if !output.out_dir.is_empty() {
-        rendered.push_str(&format!(" OUT_DIR {}", quote_token(&output.out_dir)));
+        copy_dir_contents(Path::new(&output.out_dir), &local_out)?;
+    } else {
+        fs::create_dir_all(&local_out)?;
     }
+    let local_out = relative_out.display().to_string().replace('\\', "/");
+    let mut rendered = format!("target_build_output({target}");
+    rendered.push_str(&format!(" OUT_DIR {}", quote_token(&local_out)));
     for directive in &output.directives {
         let Some((key, value)) = directive.split_once('=') else {
             continue;
         };
+        let value = if output.out_dir.is_empty() {
+            value.to_string()
+        } else {
+            value.replace(&output.out_dir, &local_out)
+        };
+        let value = value.as_str();
         match key {
             "rustc-env" => {
                 if let Some((name, value)) = value.split_once('=') {
@@ -1781,7 +1812,39 @@ fn render_build_output(target: &str, output: &CargoBuildOutput) -> String {
         }
     }
     rendered.push_str(")\n");
-    rendered
+    Ok(rendered)
+}
+
+fn sanitize_target_name(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()> {
+    if destination.exists() {
+        fs::remove_dir_all(destination)?;
+    }
+    fs::create_dir_all(destination)?;
+    if !source.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_contents(&entry.path(), &target)?;
+        } else if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn quote_token(value: &str) -> String {
@@ -1804,6 +1867,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src")).unwrap();
         dir
+    }
+
+    #[test]
+    fn materializes_cargo_build_output_into_local_build_tree() {
+        let dir = temp_project("materialize");
+        let cargo_out = dir.join("target").join("wasm32-unknown-unknown").join("out");
+        fs::create_dir_all(&cargo_out).unwrap();
+        fs::write(cargo_out.join("generated.rs"), "pub const VALUE: u8 = 7;\n").unwrap();
+        let rendered = render_build_output(
+            "demo",
+            &CargoBuildOutput {
+                out_dir: cargo_out.display().to_string(),
+                directives: vec![format!(
+                    "rustc-env=GENERATED_PATH={}",
+                    cargo_out.join("generated.rs").display()
+                )],
+            },
+            &dir,
+        )
+        .unwrap();
+        assert!(rendered.contains("OUT_DIR build/out_dirs/demo"));
+        assert!(!rendered.contains("/target/"));
+        assert!(rendered.contains("build/out_dirs/demo/generated.rs"));
+        assert!(dir.join("build/out_dirs/demo/generated.rs").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -636,7 +636,10 @@ fn run_metadata_check(
         command.arg("-L").arg(lib_dir);
     }
     if let Some(build_script) = build_script {
-        command.env("OUT_DIR", &build_script.out_dir);
+        command.env(
+            "OUT_DIR",
+            crate::build_script::absolute_out_dir(&build_script.out_dir),
+        );
         for (name, value) in &build_script.env {
             command.env(name, value);
         }

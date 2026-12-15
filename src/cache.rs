@@ -2,7 +2,7 @@ use crate::error::Result;
 use crate::hash::sha256_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Subdirectory under the cache dir that holds cached library artifacts.
 const LIBS_SUBDIR: &str = "libs";
@@ -116,7 +116,24 @@ impl Cache {
     /// Returns `true` when a cached artifact was restored. The restored file is
     /// copied (not hardlinked) so its modification time is refreshed, which
     /// keeps ninja from treating a freshly restored artifact as out of date.
+    #[allow(dead_code)]
     pub fn restore_library(&self, crate_name: &str, hash: &str, output: &Path) -> Result<bool> {
+        self.restore_library_with_mtime(crate_name, hash, output, SystemTime::now())
+    }
+
+    /// Restore a cached `.rlib` with an explicit modification time.
+    ///
+    /// RMake restores cached libraries in topological order and assigns a
+    /// monotonically increasing timestamp to each one. For every dependency
+    /// edge `A -> B`, this makes `mtime(A) <= mtime(B)`, so ninja does not see
+    /// a restored dependency as newer than its dependent.
+    pub fn restore_library_with_mtime(
+        &self,
+        crate_name: &str,
+        hash: &str,
+        output: &Path,
+        modified: SystemTime,
+    ) -> Result<bool> {
         let cached = self.cache_path(crate_name, hash);
         let cached_meta = self.cache_meta_path(crate_name, hash);
         if !cached.exists() || !cached_meta.exists() {
@@ -126,7 +143,10 @@ impl Cache {
             fs::create_dir_all(parent)?;
         }
         fs::copy(&cached, output)?;
-        fs::copy(&cached_meta, output.with_extension("rmeta"))?;
+        let output_meta = output.with_extension("rmeta");
+        fs::copy(&cached_meta, &output_meta)?;
+        set_file_mtime(output, modified)?;
+        set_file_mtime(&output_meta, modified)?;
         Ok(true)
     }
 
@@ -157,6 +177,20 @@ impl Cache {
         fs::create_dir_all(&self.dir)?;
         Ok(())
     }
+}
+
+fn set_file_mtime(path: &Path, modified: SystemTime) -> Result<()> {
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.set_times(fs::FileTimes::new().set_modified(modified))?;
+    Ok(())
+}
+
+/// Return a timestamp offset that is strictly increasing with `sequence`.
+///
+/// A millisecond step is coarse enough to survive filesystems with limited
+/// timestamp precision while remaining negligible for build scheduling.
+pub fn restore_timestamp(base: SystemTime, sequence: usize) -> SystemTime {
+    base + Duration::from_millis(sequence as u64)
 }
 
 impl Default for Cache {
@@ -324,6 +358,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn restores_libraries_with_monotonic_timestamps() {
+        let dir = test_cache_dir("mtime");
+        let cache = Cache::new_in(dir.join("cache")).unwrap();
+        for name in ["dep", "app"] {
+            let built = dir.join(format!("lib{name}.rlib"));
+            fs::write(&built, b"rlib").unwrap();
+            fs::write(dir.join(format!("lib{name}.rmeta")), b"rmeta").unwrap();
+            assert!(cache.store_library(name, "hash", &built).unwrap());
+        }
+        let base = SystemTime::now() - Duration::from_secs(60);
+        let dep = dir.join("out-dep.rlib");
+        let app = dir.join("out-app.rlib");
+        cache
+            .restore_library_with_mtime("dep", "hash", &dep, restore_timestamp(base, 0))
+            .unwrap();
+        cache
+            .restore_library_with_mtime("app", "hash", &app, restore_timestamp(base, 1))
+            .unwrap();
+        let dep_time = fs::metadata(&dep).unwrap().modified().unwrap();
+        let app_time = fs::metadata(&app).unwrap().modified().unwrap();
+        assert!(dep_time <= app_time);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

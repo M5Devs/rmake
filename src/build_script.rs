@@ -6,10 +6,15 @@
 //! dependencies for the target that declared them.
 
 use crate::error::Result;
+use crate::hash::sha256_hex;
 use crate::parser::{BuildScript, RMakefile};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::UNIX_EPOCH;
+
+const STATE_FILE: &str = ".rmake-build-script-state";
 
 /// Parsed output of one executed build script.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -93,15 +98,23 @@ pub fn execute_all_in(
         .drain(..)
         .filter(|output| !script_targets.contains(output.target.as_str()))
         .collect();
+    let host_targets = host_targets(rmakefile);
     for script in &rmakefile.build_scripts {
         let features = target_features(rmakefile, &script.target);
+        let envs = target_envs(rmakefile, &script.target);
+        let script_triple = if host_targets.contains(&script.target) {
+            host.as_str()
+        } else {
+            target_triple.as_str()
+        };
         outputs.push(run_one(
             script,
             root,
             release,
-            &target_triple,
+            script_triple,
             &host,
             &features,
+            &envs,
         )?);
     }
     rmakefile.build_script_outputs = outputs;
@@ -126,6 +139,7 @@ fn run_one(
     target_triple: &str,
     host_triple: &str,
     features: &[String],
+    package_envs: &[(String, String)],
 ) -> Result<BuildScriptOutput> {
     let source = root.join(&script.source);
     if !source.is_file() {
@@ -147,6 +161,31 @@ fn run_one(
         .join("out_dirs")
         .join(sanitize_name(&script.target));
     fs::create_dir_all(&scripts_dir)?;
+    fs::create_dir_all(&out_dir)?;
+    let out_dir = fs::canonicalize(&out_dir).unwrap_or(out_dir);
+    let state_path = out_dir.join(STATE_FILE);
+
+    let previous = read_state(&state_path);
+    let stamp = build_script_stamp(
+        &source,
+        target_triple,
+        release,
+        features,
+        package_envs,
+        previous.as_ref(),
+    );
+    if let Some(previous) = previous {
+        if previous.stamp == stamp
+            && previous
+                .output
+                .generated_files
+                .iter()
+                .all(|path| Path::new(path).is_file())
+        {
+            return Ok(previous.output);
+        }
+    }
+
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
     }
@@ -154,7 +193,14 @@ fn run_one(
     let out_dir = fs::canonicalize(&out_dir).unwrap_or(out_dir);
 
     let binary = scripts_dir.join(format!("build_{}", sanitize_name(&script.target)));
-    compile_build_script(&source, &binary)?;
+    compile_build_script(
+        &source,
+        &binary,
+        target_triple,
+        &script.target,
+        features,
+        package_envs,
+    )?;
     let output = run_build_script(
         &binary,
         &manifest_dir,
@@ -164,6 +210,7 @@ fn run_one(
         host_triple,
         &script.target,
         features,
+        package_envs,
     )?;
 
     let mut parsed = BuildScriptOutput {
@@ -179,16 +226,289 @@ fn run_one(
         eprintln!("rmake: warning: {warning}");
     }
     parsed.generated_files = list_files(&out_dir);
+    write_state(
+        &state_path,
+        &BuildScriptState {
+            stamp,
+            output: parsed.clone(),
+        },
+    )?;
     Ok(parsed)
 }
 
-fn compile_build_script(source: &Path, binary: &Path) -> Result<()> {
-    let output = Command::new("rustc")
+#[derive(Debug, Clone)]
+struct BuildScriptState {
+    stamp: String,
+    output: BuildScriptOutput,
+}
+
+/// Resolve a possibly-relative build output directory against the project
+/// working directory. Rustc resolves relative `OUT_DIR` values against the
+/// source file, not the process CWD, so generated include paths must be
+/// absolute.
+pub fn absolute_out_dir(out_dir: &str) -> String {
+    let path = Path::new(out_dir);
+    if path.is_absolute() {
+        return out_dir.to_string();
+    }
+    let base = std::env::current_dir().unwrap_or_default();
+    fs::canonicalize(base.join(path))
+        .unwrap_or_else(|_| base.join(path))
+        .display()
+        .to_string()
+}
+
+fn host_targets(rmakefile: &RMakefile) -> HashSet<String> {
+    let mut links: HashMap<String, Vec<String>> = HashMap::new();
+    for link in &rmakefile.links {
+        links
+            .entry(link.target.clone())
+            .or_default()
+            .extend(link.dependencies.iter().cloned());
+    }
+    crate::generator::collect_host_deps(rmakefile, &links)
+}
+
+fn target_envs(rmakefile: &RMakefile, target: &str) -> Vec<(String, String)> {
+    rmakefile
+        .target_envs
+        .iter()
+        .filter(|env| env.target == target)
+        .map(|env| (env.name.clone(), env.value.clone()))
+        .collect()
+}
+
+fn target_cfg_env(triple: &str) -> Vec<(String, String)> {
+    let parts: Vec<&str> = triple.split('-').collect();
+    let arch = parts.first().copied().unwrap_or("");
+    let vendor = parts.get(1).copied().unwrap_or("");
+    let os = parts.get(2).copied().unwrap_or("");
+    let env = parts.get(3).copied().unwrap_or("");
+    let pointer_width = if arch.ends_with("64") {
+        "64"
+    } else if arch.ends_with("16") {
+        "16"
+    } else {
+        "32"
+    };
+    let family = if arch.starts_with("wasm") {
+        "wasm"
+    } else if os == "windows" {
+        "windows"
+    } else {
+        "unix"
+    };
+    let endian = if arch.starts_with("mips") || arch.starts_with("powerpc") {
+        "big"
+    } else {
+        "little"
+    };
+    [
+        ("CARGO_CFG_TARGET_ARCH", arch),
+        ("CARGO_CFG_TARGET_VENDOR", vendor),
+        ("CARGO_CFG_TARGET_OS", os),
+        ("CARGO_CFG_TARGET_ENV", env),
+        ("CARGO_CFG_TARGET_FAMILY", family),
+        ("CARGO_CFG_TARGET_POINTER_WIDTH", pointer_width),
+        ("CARGO_CFG_TARGET_ENDIAN", endian),
+        ("CARGO_CFG_TARGET_FEATURES", ""),
+        ("CARGO_CFG_SANITIZE", ""),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect()
+}
+
+fn build_script_stamp(
+    source: &Path,
+    target_triple: &str,
+    release: bool,
+    features: &[String],
+    package_envs: &[(String, String)],
+    previous: Option<&BuildScriptState>,
+) -> String {
+    let mut data = Vec::new();
+    data.extend_from_slice(source.to_string_lossy().as_bytes());
+    data.push(0);
+    if let Ok(contents) = fs::read(source) {
+        data.extend_from_slice(&contents);
+    }
+    data.push(0);
+    data.extend_from_slice(target_triple.as_bytes());
+    data.push(0);
+    data.push(u8::from(release));
+    let mut features: Vec<&str> = features.iter().map(String::as_str).collect();
+    features.sort_unstable();
+    for feature in features {
+        data.extend_from_slice(feature.as_bytes());
+        data.push(0);
+    }
+    let mut envs: Vec<(&str, &str)> = package_envs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    envs.sort_unstable();
+    for (name, value) in envs {
+        data.extend_from_slice(name.as_bytes());
+        data.push(0);
+        data.extend_from_slice(value.as_bytes());
+        data.push(0);
+    }
+    if let Some(previous) = previous {
+        for path in &previous.output.rerun_if_changed {
+            data.extend_from_slice(path.as_bytes());
+            data.push(0);
+            match fs::metadata(path) {
+                Ok(metadata) => {
+                    data.push(0);
+                    data.extend_from_slice(&metadata.len().to_le_bytes());
+                    if let Ok(modified) = metadata.modified() {
+                        if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
+                            data.extend_from_slice(&duration.as_nanos().to_le_bytes());
+                        }
+                    }
+                }
+                Err(_) => data.push(1),
+            }
+            data.push(0);
+        }
+    }
+    sha256_hex(&data)
+}
+
+fn read_state(path: &Path) -> Option<BuildScriptState> {
+    let content = fs::read_to_string(path).ok()?;
+    let mut lines = content.lines();
+    let stamp = lines.next()?.strip_prefix("stamp\t")?.to_string();
+    let mut output = BuildScriptOutput::default();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        match parts.next()? {
+            "target" => output.target = unescape(parts.next()?),
+            "source" => output.source = unescape(parts.next()?),
+            "out_dir" => output.out_dir = unescape(parts.next()?),
+            "link_lib" => output.link_libs.push(unescape(parts.next()?)),
+            "link_search" => output.link_search.push(unescape(parts.next()?)),
+            "link_arg" => output.link_args.push(unescape(parts.next()?)),
+            "cfg" => output.cfgs.push(unescape(parts.next()?)),
+            "env" => {
+                let name = unescape(parts.next()?);
+                let value = unescape(parts.next()?);
+                output.env.push((name, value));
+            }
+            "rerun" => output.rerun_if_changed.push(unescape(parts.next()?)),
+            "generated" => output.generated_files.push(unescape(parts.next()?)),
+            "warning" => output.warnings.push(unescape(parts.next()?)),
+            _ => {}
+        }
+    }
+    Some(BuildScriptState { stamp, output })
+}
+
+fn write_state(path: &Path, state: &BuildScriptState) -> Result<()> {
+    let mut content = format!("stamp\t{}\n", escape(&state.stamp));
+    push_state_field(&mut content, "target", &state.output.target);
+    push_state_field(&mut content, "source", &state.output.source);
+    push_state_field(&mut content, "out_dir", &state.output.out_dir);
+    for value in &state.output.link_libs {
+        push_state_field(&mut content, "link_lib", value);
+    }
+    for value in &state.output.link_search {
+        push_state_field(&mut content, "link_search", value);
+    }
+    for value in &state.output.link_args {
+        push_state_field(&mut content, "link_arg", value);
+    }
+    for value in &state.output.cfgs {
+        push_state_field(&mut content, "cfg", value);
+    }
+    for (name, value) in &state.output.env {
+        content.push_str("env\t");
+        content.push_str(&escape(name));
+        content.push('\t');
+        content.push_str(&escape(value));
+        content.push('\n');
+    }
+    for value in &state.output.rerun_if_changed {
+        push_state_field(&mut content, "rerun", value);
+    }
+    for value in &state.output.generated_files {
+        push_state_field(&mut content, "generated", value);
+    }
+    for value in &state.output.warnings {
+        push_state_field(&mut content, "warning", value);
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
+fn push_state_field(content: &mut String, key: &str, value: &str) {
+    content.push_str(key);
+    content.push('\t');
+    content.push_str(&escape(value));
+    content.push('\n');
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
+fn unescape(value: &str) -> String {
+    let mut result = String::new();
+    let mut chars = value.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            result.push(character);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => result.push('\n'),
+            Some('t') => result.push('\t'),
+            Some('\\') => result.push('\\'),
+            Some(other) => {
+                result.push('\\');
+                result.push(other);
+            }
+            None => result.push('\\'),
+        }
+    }
+    result
+}
+
+fn compile_build_script(
+    source: &Path,
+    binary: &Path,
+    target_triple: &str,
+    target_name: &str,
+    features: &[String],
+    package_envs: &[(String, String)],
+) -> Result<()> {
+    let mut command = Command::new("rustc");
+    command
         .arg("--edition")
         .arg("2021")
         .arg(source)
         .arg("-o")
         .arg(binary)
+        .arg("--cap-lints")
+        .arg("allow")
+        .env("CARGO_PKG_NAME", target_name);
+    for feature in features {
+        command.arg("--cfg").arg(format!("feature=\"{feature}\""));
+    }
+    for (name, value) in target_cfg_env(target_triple) {
+        command.env(name, value);
+    }
+    for (name, value) in package_envs {
+        command.env(name, value);
+    }
+    let output = command
         .output()
         .map_err(|error| anyhow!("failed to execute rustc for build script: {error}"))?;
     if !output.status.success() {
@@ -212,6 +532,7 @@ fn run_build_script(
     host_triple: &str,
     target_name: &str,
     features: &[String],
+    package_envs: &[(String, String)],
 ) -> Result<std::process::Output> {
     let mut command = Command::new(binary);
     command
@@ -225,7 +546,14 @@ fn run_build_script(
         .env("CARGO_MANIFEST_DIR", manifest_dir)
         .env("CARGO_PKG_NAME", target_name)
         .env("CARGO_PKG_VERSION", "0.0.0")
+        .env("RUSTC", "rustc")
         .env("NUM_JOBS", "1");
+    for (name, value) in target_cfg_env(target_triple) {
+        command.env(name, value);
+    }
+    for (name, value) in package_envs {
+        command.env(name, value);
+    }
     for feature in features {
         let key = format!(
             "CARGO_FEATURE_{}",
@@ -488,6 +816,43 @@ mod tests {
         assert!(fs::read_to_string(generated)
             .unwrap()
             .contains("Hello from build.rs!"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_unchanged_build_script_and_reruns_after_source_change() {
+        let dir = temp_dir("incremental");
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n\
+             let manifest = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n\
+             let path = std::path::Path::new(&manifest).join(\"runs.txt\");\n\
+             let count = std::fs::read_to_string(&path).unwrap_or_default().lines().count() + 1;\n\
+             std::fs::write(path, format!(\"{}\\n\", count)).unwrap();\n\
+             let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+             std::fs::write(std::path::Path::new(&out).join(\"generated.rs\"), \"\").unwrap();\n\
+             }\n",
+        )
+        .unwrap();
+        let mut makefile = RMakefile::default();
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("runs.txt")).unwrap(), "1\n");
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("runs.txt")).unwrap(), "1\n");
+        fs::write(
+            dir.join("build.rs"),
+            format!(
+                "{}\n// changed\n",
+                fs::read_to_string(dir.join("build.rs")).unwrap()
+            ),
+        )
+        .unwrap();
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("runs.txt")).unwrap(), "2\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
