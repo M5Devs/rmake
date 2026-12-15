@@ -235,6 +235,7 @@ impl Fetcher {
     pub fn fetch_local(&self, name: &str, path: &Path) -> Result<FetchedCrate> {
         let path = fs::canonicalize(path)
             .map_err(|error| anyhow!("failed to resolve local crate '{}': {error}", path.display()))?;
+        let path = strip_verbatim_prefix(path);
         let root = if path.is_file() {
             path.parent().unwrap_or(&path).to_path_buf()
         } else {
@@ -309,6 +310,22 @@ impl Fetcher {
             .join("resolved")
             .join(format!("{name}-{}.txt", &digest[..16]))
     }
+}
+
+/// Windows canonicalization returns a `\\?\` verbatim path. Ninja and rustc
+/// both handle ordinary drive paths more reliably, so strip the prefix.
+fn strip_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 /// Build a [`FetchedCrate`] from a directory containing a Cargo.toml,
