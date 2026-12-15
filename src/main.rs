@@ -14,7 +14,9 @@ mod lockfile;
 mod parser;
 mod preflight;
 mod profiler;
+mod resources;
 mod scaffold;
+mod scheduler;
 mod semver;
 mod toml;
 

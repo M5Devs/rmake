@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.7.0" src="https://img.shields.io/badge/version-0.7.0-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 0.8.0" src="https://img.shields.io/badge/version-0.8.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -160,7 +160,10 @@ reported as comments so nothing silently disappears.
 | Feature | Cargo | RMake |
 |---|---|---|
 | Build Backend | Monolithic internal | Ninja (World's fastest DAG) |
+| Hardware-Aware Scheduling | Fixed job count | ✅ CPU/RAM detection + DAG clusters |
+| Pipelined Metadata | One rustc pass per crate | ✅ `.rmeta` and `.rlib` in one pass |
 | Multi-project Global Artifact Cache | ❌ No (Recompiles per project) | ✅ Yes (`~/.rmake/cache/`) |
+| Dirty-Only Pre-flight | Full rebuild or no check | ✅ Checks changed crates only |
 | Pre-flight Syntax/Type Fast Fail | ❌ No | ✅ Yes (`rustc --emit=metadata`) |
 | Native C/C++ FFI without build.rs | ❌ Clunky `build.rs` + `cc` crate | ✅ Native (`add_c_library`, etc.) |
 | Cross-Platform Targets | Requires wrappers / Docker | ✅ Built-in (`--target` + host proc-macro split) |

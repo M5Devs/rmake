@@ -7,9 +7,11 @@ use crate::error::Result;
 use crate::parser::RMakefile;
 
 const RUSTC_RULE: &str =
-    "rule rustc\n  command = env $rustc_env rustc $rustc_flags -o $out $in\n  description = RUSTC $out\n";
+    "rule rustc\n  command = env $rustc_env rustc $rustc_flags -o $out $sources\n  description = RUSTC $out\n";
 
-const RUSTC_TEST_RULE: &str = "rule rustc_test\n  command = env $rustc_env rustc --test $rustc_flags -o $out $in\n  description = TEST $out\n";
+const RUSTC_LIB_RULE: &str = "rule rustc_lib\n  command = env $rustc_env rustc $rustc_flags --emit=metadata=$rmeta,link -o $rlib $sources\n  description = RUSTC $out\n";
+
+const RUSTC_TEST_RULE: &str = "rule rustc_test\n  command = env $rustc_env rustc --test $rustc_flags -o $out $sources\n  description = TEST $out\n";
 
 const CC_RULE: &str = "rule cc\n  command = gcc $cflags -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = CC $out\n";
 
@@ -33,6 +35,10 @@ const DEBUG_FLAGS: &str = "-C opt-level=0 -C debuginfo=2 -C embed-bitcode=no";
 /// Rustc flags for the release profile.
 const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0 -C embed-bitcode=no";
 
+/// Host build dependencies (proc macros and build scripts) do not need the
+/// target optimization profile; Cargo's `build-override` keeps them at O0.
+const HOST_FLAGS: &str = "-C opt-level=0 -C debuginfo=0 -C embed-bitcode=no";
+
 /// LLVM codegen units used for every rustc invocation. More units let LLVM
 /// parallelize within a single crate, at the cost of some cross-unit
 /// optimization.
@@ -47,7 +53,7 @@ fn codegen_units_override() -> Option<usize> {
 /// parallel, so one unit per crate avoids oversubscribing the CPU with
 /// per-crate LLVM workers.
 pub fn codegen_units() -> usize {
-    codegen_units_override().unwrap_or(1)
+    codegen_units_override().unwrap_or_else(|| crate::resources::Resources::detect().codegen_units)
 }
 
 /// Codegen units for the final binary, where intra-crate parallelism wins.
@@ -110,22 +116,24 @@ pub fn generate(
 
     let mut out = String::new();
     out.push_str(RUSTC_RULE);
+    out.push_str(RUSTC_LIB_RULE);
     out.push_str(RUSTC_TEST_RULE);
     out.push_str(CC_RULE);
     out.push_str(CXX_RULE);
     out.push_str(AR_RULE);
     out.push_str(WASM_BINDGEN_RULE);
+    let resources = crate::resources::Resources::detect();
+    out.push_str(&format!(
+        "pool codegen_pool\n  depth = {}\npool heavy_link_pool\n  depth = {}\n",
+        resources.jobs,
+        resources.link_pool_depth()
+    ));
     out.push('\n');
 
     let edition = edition(rmakefile);
     let wasm_target = target.is_some_and(|triple| triple.starts_with("wasm32"));
     let base_profile_flags = if release { RELEASE_FLAGS } else { DEBUG_FLAGS };
-    let profile_flags = format!("{base_profile_flags} -C codegen-units={}", codegen_units());
-    let target_profile_flags = if panic_abort(release, target) {
-        format!("{profile_flags} -C panic=abort")
-    } else {
-        profile_flags.clone()
-    };
+    let host_profile_flags = format!("{HOST_FLAGS} -C codegen-units={}", codegen_units());
     let final_flags = format!("{base_profile_flags} -C codegen-units={}", final_codegen_units());
     let final_profile_flags = if panic_abort(release, target) {
         format!("{final_flags} -C panic=abort")
@@ -191,6 +199,14 @@ pub fn generate(
     } else {
         HashSet::new()
     };
+    let schedule = crate::scheduler::plan(&target_infos(rmakefile), &link_deps);
+    let order_index: HashMap<&str, usize> = schedule
+        .order
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
+        .collect();
+
     let library_outputs: HashMap<String, String> = rmakefile
         .libraries
         .iter()
@@ -202,6 +218,39 @@ pub fn generate(
         .filter(|library| host_set.contains(&library.name))
         .map(|library| (library.name.clone(), host_library_output(library)))
         .collect();
+    // Every rlib emits an `.rmeta` alongside the artifact. Dependent library
+    // compiles use the metadata file; final links use the rlib.
+    let library_metadata: HashMap<String, String> = rmakefile
+        .libraries
+        .iter()
+        .map(|library| {
+            let output = if library.crate_type == "rlib" {
+                metadata_output(library, false)
+            } else {
+                library_output(library, target)
+            };
+            (library.name.clone(), output)
+        })
+        .collect();
+    let host_metadata: HashMap<String, String> = rmakefile
+        .libraries
+        .iter()
+        .filter(|library| host_set.contains(&library.name))
+        .map(|library| {
+            let output = if library.crate_type == "rlib" {
+                metadata_output(library, true)
+            } else {
+                host_library_output(library)
+            };
+            (library.name.clone(), output)
+        })
+        .collect();
+
+    if !schedule.critical_path.is_empty() {
+        writeln!(out, "# critical-path: {}", schedule.critical_path.join(" -> "))?;
+    }
+    writeln!(out, "# independent-clusters: {}", schedule.clusters.len())?;
+    out.push('\n');
 
     // Merge include directories per target.
     let mut include_dirs: HashMap<String, Vec<String>> = HashMap::new();
@@ -322,7 +371,14 @@ pub fn generate(
     }
 
     // --- Rust libraries ---
-    for library in &rmakefile.libraries {
+    let mut libraries: Vec<&crate::parser::RustLibrary> = rmakefile.libraries.iter().collect();
+    libraries.sort_by_key(|library| {
+        order_index
+            .get(library.name.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    for library in libraries {
         let deps = link_deps.get(&library.name).cloned().unwrap_or_default();
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         let rust_deps: Vec<&str> = deps
@@ -332,24 +388,54 @@ pub fn generate(
             })
             .map(|s| s.as_str())
             .collect();
-
+        let build_script = crate::build_script::output_for(rmakefile, &library.name);
+        let env = rustc_env(&library.name, build_script, &target_envs);
+        let is_rlib = library.crate_type == "rlib";
         let build_target = (library.crate_type != "proc-macro" || target.is_none())
             && (!host_set.contains(&library.name) || target_set.contains(&library.name));
+
         if build_target {
-            let dep_outputs = dependency_outputs(&rust_deps, &library_outputs, &host_outputs, &target_set);
-            let order_only = order_only_inputs(&dep_refs, &c_lib_names, &dep_outputs);
-            let extern_flags = extern_flags(&library.name, &rust_deps, &dep_outputs, &aliases, &crate_names);
-            let mut lib_path_flag = lib_path_flags(&rust_deps, &dep_outputs);
-            if target.is_some() && !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
+            let metadata_deps = dependency_outputs(
+                &rust_deps,
+                &library_metadata,
+                &host_metadata,
+                &target_set,
+            );
+            let dep_outputs =
+                dependency_outputs(&rust_deps, &library_outputs, &host_outputs, &target_set);
+            let extern_outputs = if is_rlib {
+                &metadata_deps
+            } else {
+                &dep_outputs
+            };
+            let implicit = implicit_inputs(
+                build_script,
+                None,
+                &dep_refs,
+                &c_lib_names,
+                &dep_outputs,
+            );
+            let extern_flags =
+                extern_flags(&library.name, &rust_deps, extern_outputs, &aliases, &crate_names);
+            let mut lib_path_flag = lib_path_flags(&rust_deps, extern_outputs);
+            if target.is_some()
+                && !host_set.is_empty()
+                && !lib_path_flag
+                    .split_whitespace()
+                    .any(|flag| flag == "host")
+            {
                 lib_path_flag.push_str(" -L host");
             }
+            let artifact_flags = artifact_profile_flags(
+                base_profile_flags,
+                &schedule,
+                &library.name,
+                release,
+                target,
+            );
             let mut flags: Vec<String> = vec![
                 format!("--edition {}", target_edition(rmakefile, &library.name, edition)),
-                if library.crate_type == "rlib" {
-                    target_profile_flags.clone()
-                } else {
-                    final_profile_flags.clone()
-                },
+                artifact_flags,
                 format!("--crate-type {}", library.crate_type),
                 format!("--crate-name {}", internal_crate_name(rmakefile, &library.name)),
                 extern_flags,
@@ -370,21 +456,43 @@ pub fn generate(
             if !native_lib_flags.is_empty() {
                 flags.push(native_lib_flags);
             }
-            let build_script = crate::build_script::output_for(rmakefile, &library.name);
             if let Some(build_script) = build_script {
                 flags.extend(build_script.rustc_flags());
             }
+            if let Some(flag) = incremental_flag(&library.name, &library.sources, "target", release) {
+                flags.push(flag);
+            }
             let flags_str = flags.join(" ").trim().to_string();
-            writeln!(
-                out,
-                "build {}: rustc {}{}{}",
-                library_output(library, target),
-                library.sources.join(" "),
-                build_script_implicit(build_script),
-                order_only
-            )?;
+            let output = library_output(library, target);
+            if is_rlib {
+                let rmeta = metadata_output(library, false);
+                writeln!(
+                    out,
+                    "build {} {}: rustc_lib {}{}",
+                    output,
+                    rmeta,
+                    library.sources.join(" "),
+                    implicit
+                )?;
+                writeln!(out, "  rlib = {output}")?;
+                writeln!(out, "  rmeta = {rmeta}")?;
+            } else {
+                writeln!(
+                    out,
+                    "build {}: rustc {}{}",
+                    output,
+                    library.sources.join(" "),
+                    implicit
+                )?;
+            }
+            writeln!(out, "  sources = {}", library.sources.join(" "))?;
             writeln!(out, "  rustc_flags = {}", flags_str)?;
-            let env = rustc_env(&library.name, build_script, &target_envs);
+            let pool = if library.crate_type == "cdylib" {
+                "heavy_link_pool"
+            } else {
+                "codegen_pool"
+            };
+            writeln!(out, "  pool = {pool}")?;
             if !env.is_empty() {
                 writeln!(out, "  rustc_env = {env}")?;
             }
@@ -392,12 +500,35 @@ pub fn generate(
         }
 
         if host_set.contains(&library.name) {
-            let order_only = order_only_inputs(&dep_refs, &c_lib_names, &host_outputs);
-            let extern_flags = extern_flags(&library.name, &rust_deps, &host_outputs, &aliases, &crate_names);
-            let lib_path_flag = lib_path_flags(&rust_deps, &host_outputs);
+            let output = if target.is_some() {
+                host_library_output(library)
+            } else {
+                library_output(library, None)
+            };
+            let metadata_deps = dependency_outputs(
+                &rust_deps,
+                &host_metadata,
+                &host_outputs,
+                &HashSet::new(),
+            );
+            let extern_outputs = if is_rlib {
+                &metadata_deps
+            } else {
+                &host_outputs
+            };
+            let implicit = implicit_inputs(
+                build_script,
+                None,
+                &dep_refs,
+                &c_lib_names,
+                &host_outputs,
+            );
+            let extern_flags =
+                extern_flags(&library.name, &rust_deps, extern_outputs, &aliases, &crate_names);
+            let lib_path_flag = lib_path_flags(&rust_deps, extern_outputs);
             let mut flags: Vec<String> = vec![
                 format!("--edition {}", target_edition(rmakefile, &library.name, edition)),
-                profile_flags.clone(),
+                host_profile_flags.clone(),
                 format!("--crate-type {}", library.crate_type),
                 format!("--crate-name {}", internal_crate_name(rmakefile, &library.name)),
                 extern_flags,
@@ -418,26 +549,37 @@ pub fn generate(
             if !native_lib_flags.is_empty() {
                 flags.push(native_lib_flags);
             }
-            let build_script = crate::build_script::output_for(rmakefile, &library.name);
             if let Some(build_script) = build_script {
                 flags.extend(build_script.rustc_flags());
             }
+            if let Some(flag) = incremental_flag(&library.name, &library.sources, "host", release) {
+                flags.push(flag);
+            }
             let flags_str = flags.join(" ").trim().to_string();
-            let output = if target.is_some() {
-                host_library_output(library)
+            if is_rlib {
+                let rmeta = metadata_output(library, true);
+                writeln!(
+                    out,
+                    "build {} {}: rustc_lib {}{}",
+                    output,
+                    rmeta,
+                    library.sources.join(" "),
+                    implicit
+                )?;
+                writeln!(out, "  rlib = {output}")?;
+                writeln!(out, "  rmeta = {rmeta}")?;
             } else {
-                library_output(library, None)
-            };
-            writeln!(
-                out,
-                "build {}: rustc {}{}{}",
-                output,
-                library.sources.join(" "),
-                build_script_implicit(build_script),
-                order_only
-            )?;
+                writeln!(
+                    out,
+                    "build {}: rustc {}{}",
+                    output,
+                    library.sources.join(" "),
+                    implicit
+                )?;
+            }
+            writeln!(out, "  sources = {}", library.sources.join(" "))?;
             writeln!(out, "  rustc_flags = {}", flags_str)?;
-            let env = rustc_env(&library.name, build_script, &target_envs);
+            writeln!(out, "  pool = codegen_pool")?;
             if !env.is_empty() {
                 writeln!(out, "  rustc_env = {env}")?;
             }
@@ -446,7 +588,15 @@ pub fn generate(
     }
 
     // --- Rust executables ---
-    for executable in &rmakefile.executables {
+    let mut executables: Vec<&crate::parser::RustExecutable> =
+        rmakefile.executables.iter().collect();
+    executables.sort_by_key(|executable| {
+        order_index
+            .get(executable.name.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    for executable in executables {
         let deps = link_deps.get(&executable.name).cloned().unwrap_or_default();
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         let rust_deps: Vec<&str> = deps
@@ -457,7 +607,9 @@ pub fn generate(
             .map(|s| s.as_str())
             .collect();
         let dep_outputs = dependency_outputs(&rust_deps, &library_outputs, &host_outputs, &target_set);
-        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &dep_outputs);
+        let build_script = crate::build_script::output_for(rmakefile, &executable.name);
+        let implicit =
+            implicit_inputs(build_script, None, &dep_refs, &c_lib_names, &dep_outputs);
         let extern_flags = extern_flags(&executable.name, &rust_deps, &dep_outputs, &aliases, &crate_names);
         let mut lib_path_flag = lib_path_flags(&rust_deps, &dep_outputs);
         if target.is_some() && !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
@@ -492,20 +644,23 @@ pub fn generate(
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
-        let build_script = crate::build_script::output_for(rmakefile, &executable.name);
         if let Some(build_script) = build_script {
             flags.extend(build_script.rustc_flags());
+        }
+        if let Some(flag) = incremental_flag(&executable.name, &executable.sources, "target", release) {
+            flags.push(flag);
         }
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
-            "build {}: rustc {}{}{}",
+            "build {}: rustc {}{}",
             executable.name,
             executable.sources.join(" "),
-            build_script_implicit(build_script),
-            order_only
+            implicit
         )?;
+        writeln!(out, "  sources = {}", executable.sources.join(" "))?;
         writeln!(out, "  rustc_flags = {}", flags_str)?;
+        writeln!(out, "  pool = heavy_link_pool")?;
         let env = rustc_env(&executable.name, build_script, &target_envs);
         if !env.is_empty() {
             writeln!(out, "  rustc_env = {env}")?;
@@ -514,7 +669,14 @@ pub fn generate(
     }
 
     // --- Rust test targets ---
-    for test in &rmakefile.tests {
+    let mut tests: Vec<&crate::parser::RustTest> = rmakefile.tests.iter().collect();
+    tests.sort_by_key(|test| {
+        order_index
+            .get(test.name.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    for test in tests {
         let deps = link_deps.get(&test.name).cloned().unwrap_or_default();
         let dep_refs: Vec<&str> = deps.iter().map(|s| s.as_str()).collect();
         let rust_deps: Vec<&str> = deps
@@ -525,7 +687,9 @@ pub fn generate(
             .map(|s| s.as_str())
             .collect();
         let dep_outputs = dependency_outputs(&rust_deps, &library_outputs, &host_outputs, &target_set);
-        let order_only = order_only_inputs(&dep_refs, &c_lib_names, &dep_outputs);
+        let build_script = crate::build_script::output_for(rmakefile, &test.name);
+        let implicit =
+            implicit_inputs(build_script, None, &dep_refs, &c_lib_names, &dep_outputs);
         let extern_flags = extern_flags(&test.name, &rust_deps, &dep_outputs, &aliases, &crate_names);
         let mut lib_path_flag = lib_path_flags(&rust_deps, &dep_outputs);
         if target.is_some() && !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
@@ -557,20 +721,23 @@ pub fn generate(
         if !native_lib_flags.is_empty() {
             flags.push(native_lib_flags);
         }
-        let build_script = crate::build_script::output_for(rmakefile, &test.name);
         if let Some(build_script) = build_script {
             flags.extend(build_script.rustc_flags());
+        }
+        if let Some(flag) = incremental_flag(&test.name, &test.sources, "target", release) {
+            flags.push(flag);
         }
         let flags_str = flags.join(" ").trim().to_string();
         writeln!(
             out,
-            "build {}: rustc_test {}{}{}",
+            "build {}: rustc_test {}{}",
             test.name,
             test.sources.join(" "),
-            build_script_implicit(build_script),
-            order_only
+            implicit
         )?;
+        writeln!(out, "  sources = {}", test.sources.join(" "))?;
         writeln!(out, "  rustc_flags = {}", flags_str)?;
+        writeln!(out, "  pool = heavy_link_pool")?;
         let env = rustc_env(&test.name, build_script, &target_envs);
         if !env.is_empty() {
             writeln!(out, "  rustc_env = {env}")?;
@@ -602,6 +769,7 @@ pub fn generate(
             let js = format!("{}/{}.js", bindgen.out_dir, bindgen.target);
             writeln!(out, "build {} {}: wasm_bindgen {}", wasm, js, input)?;
             writeln!(out, "  out_dir = {}", bindgen.out_dir)?;
+            writeln!(out, "  pool = heavy_link_pool")?;
             out.push('\n');
         }
     }
@@ -643,6 +811,128 @@ pub fn generate(
     }
 
     Ok(out)
+}
+
+/// All Rust targets in the RMakefile, used for scheduling.
+fn target_infos(rmakefile: &RMakefile) -> Vec<crate::scheduler::TargetInfo> {
+    rmakefile
+        .libraries
+        .iter()
+        .map(|target| crate::scheduler::TargetInfo {
+            name: target.name.clone(),
+            sources: target.sources.clone(),
+        })
+        .chain(rmakefile.executables.iter().map(|target| {
+            crate::scheduler::TargetInfo {
+                name: target.name.clone(),
+                sources: target.sources.clone(),
+            }
+        }))
+        .chain(rmakefile.tests.iter().map(|target| crate::scheduler::TargetInfo {
+            name: target.name.clone(),
+            sources: target.sources.clone(),
+        }))
+        .collect()
+}
+
+/// Metadata output for an rlib target.
+fn metadata_output(library: &crate::parser::RustLibrary, host: bool) -> String {
+    if host {
+        format!("host/lib{}.rmeta", library.name)
+    } else {
+        format!("lib{}.rmeta", library.name)
+    }
+}
+
+
+/// Codegen units for a dependency crate. Large crates with many dependents
+/// sit on the critical path, so let LLVM use idle cores there.
+fn dynamic_codegen_units(schedule: &crate::scheduler::Schedule, name: &str) -> usize {
+    if let Some(units) = codegen_units_override() {
+        return units;
+    }
+    let Some(node) = schedule.node(name) else {
+        return codegen_units();
+    };
+    if node.transitive_dependents >= 6
+        || node.source_bytes >= 512 * 1024
+        || schedule.weight(name) >= 6_000_000
+    {
+        crate::resources::Resources::detect().codegen_units
+    } else {
+        codegen_units()
+    }
+}
+
+fn artifact_profile_flags(
+    base: &str,
+    schedule: &crate::scheduler::Schedule,
+    name: &str,
+    release: bool,
+    target: Option<&str>,
+) -> String {
+    let mut flags = format!(
+        "{base} -C codegen-units={}",
+        dynamic_codegen_units(schedule, name)
+    );
+    if panic_abort(release, target) {
+        flags.push_str(" -C panic=abort");
+    }
+    flags
+}
+
+/// Enable rustc's native incremental cache for workspace crates. Fetched
+/// dependency sources live under the RMake cache and are left out.
+fn incremental_flag(
+    name: &str,
+    sources: &[String],
+    phase: &str,
+    release: bool,
+) -> Option<String> {
+    let opt_in = std::env::var("RMAKE_INCREMENTAL")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if release && !opt_in {
+        return None;
+    }
+    if std::env::var("RMAKE_INCREMENTAL")
+        .map(|value| value == "0" || value.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let cache_dir = std::env::var("RMAKE_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            std::path::PathBuf::from(home).join(".rmake").join("cache")
+        });
+    if sources.is_empty()
+        || sources.iter().any(|source| {
+            let path = Path::new(source);
+            let text = path.to_string_lossy();
+            path.starts_with(&cache_dir)
+                || text.contains("/.cargo/registry/")
+                || text.contains("/.cargo/git/")
+        })
+    {
+        return None;
+    }
+    let base = std::env::var("RMAKE_INCREMENTAL_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(".rmake/incremental"));
+    let safe_name: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = base.join(format!("{safe_name}-{phase}"));
+    Some(format!("-C incremental={}", dir.display()))
 }
 
 /// Output file name for a Rust library target.
@@ -1030,9 +1320,11 @@ fn extern_flags(
 
 /// Implicit Ninja inputs contributed by a build script: the script itself,
 /// files it asks us to watch, and code generated into `OUT_DIR`.
-fn build_script_implicit(build_script: Option<&crate::build_script::BuildScriptOutput>) -> String {
+fn build_script_inputs(
+    build_script: Option<&crate::build_script::BuildScriptOutput>,
+) -> Vec<String> {
     let Some(build_script) = build_script else {
-        return String::new();
+        return Vec::new();
     };
     let mut inputs = Vec::new();
     if !build_script.source.is_empty() {
@@ -1040,6 +1332,32 @@ fn build_script_implicit(build_script: Option<&crate::build_script::BuildScriptO
     }
     inputs.extend(build_script.rerun_if_changed.iter().cloned());
     inputs.extend(build_script.generated_files.iter().cloned());
+    inputs.sort();
+    inputs.dedup();
+    inputs
+}
+
+/// Ninja implicit inputs: build-script outputs plus dependency artifacts.
+/// Implicit inputs dirty the output when they change but are not passed to
+/// rustc through `$in`.
+fn implicit_inputs(
+    build_script: Option<&crate::build_script::BuildScriptOutput>,
+    extra: Option<&str>,
+    deps: &[&str],
+    c_lib_names: &HashSet<&str>,
+    library_outputs: &HashMap<String, String>,
+) -> String {
+    let mut inputs = build_script_inputs(build_script);
+    if let Some(extra) = extra {
+        inputs.push(extra.to_string());
+    }
+    for dep in deps {
+        if let Some(path) = library_outputs.get(*dep) {
+            inputs.push(path.clone());
+        } else if c_lib_names.contains(dep) {
+            inputs.push(format!("lib{dep}.a"));
+        }
+    }
     inputs.sort();
     inputs.dedup();
     if inputs.is_empty() {
@@ -1079,35 +1397,6 @@ fn shell_quote(value: &str) -> String {
 /// and ninja builds libraries before dependents, without passing the rlib as a
 /// rustc source input.
 ///
-/// Host dependencies use their `host/` artifact. Only targets declared in this
-/// RMakefile become order-only inputs; pre-built externs (files already on
-/// disk) are not built by ninja.
-/// `c_lib_names` is the set of C/C++ library names (which produce `.a` files
-/// instead of `.rlib` files).
-fn order_only_inputs(
-    deps: &[&str],
-    c_lib_names: &HashSet<&str>,
-    library_outputs: &HashMap<String, String>,
-) -> String {
-    let parts: Vec<String> = deps
-        .iter()
-        .filter_map(|dep| {
-            if let Some(path) = library_outputs.get(*dep) {
-                Some(path.clone())
-            } else if c_lib_names.contains(dep) {
-                Some(format!("lib{}.a", dep))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" || {}", parts.join(" "))
-    }
-}
-
 fn edition(rmakefile: &RMakefile) -> &str {
     rmakefile
         .project
@@ -1385,7 +1674,7 @@ mod tests {
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         // The executable depends on the C archive (order-only).
-        assert!(ninja.contains("build demo: rustc src/main.rs || libc_math.a"));
+        assert!(ninja.contains("build demo: rustc src/main.rs | libc_math.a"));
         // rustc is told to link the C library.
         assert!(ninja.contains("-L . -lc_math"));
     }
@@ -1460,10 +1749,93 @@ mod tests {
             ..RMakefile::default()
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
-        assert!(ninja.contains("build libmath_lib.rlib: rustc src/math.rs"));
-        assert!(ninja.contains("build calc: rustc src/main.rs || libmath_lib.rlib"));
+        assert!(ninja.contains(
+            "build libmath_lib.rlib libmath_lib.rmeta: rustc_lib src/math.rs"
+        ));
+        assert!(ninja.contains("build calc: rustc src/main.rs | libmath_lib.rlib"));
         assert!(ninja.contains("--extern math_lib=libmath_lib.rlib -L ."));
         assert!(ninja.contains("default calc"));
+    }
+
+    #[test]
+    fn emits_pipelined_metadata_edges_for_library_chain() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "pipeline".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "app".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![
+                crate::parser::RustLibrary {
+                    name: "math".into(),
+                    sources: vec!["src/math.rs".into()],
+                    crate_type: "rlib".to_string(),
+                },
+                crate::parser::RustLibrary {
+                    name: "util".into(),
+                    sources: vec!["src/util.rs".into()],
+                    crate_type: "rlib".to_string(),
+                },
+            ],
+            links: vec![
+                crate::parser::LinkCrates {
+                    target: "util".into(),
+                    dependencies: vec!["math".into()],
+                },
+                crate::parser::LinkCrates {
+                    target: "app".into(),
+                    dependencies: vec!["util".into()],
+                },
+            ],
+            ..empty_makefile()
+        };
+        let ninja = generate(&makefile, true, None, None).unwrap();
+        assert!(ninja.contains("build libmath.rlib libmath.rmeta: rustc_lib src/math.rs"));
+        assert!(ninja.contains(
+            "build libutil.rlib libutil.rmeta: rustc_lib src/util.rs | libmath.rlib"
+        ));
+        assert!(ninja.contains("build app: rustc src/main.rs | libutil.rlib"));
+        assert!(ninja.contains("--extern math=libmath.rmeta"));
+        assert!(ninja.contains("  rmeta = libmath.rmeta"));
+        assert!(ninja.contains("rule rustc_lib"));
+        assert!(ninja.contains("  sources = src/util.rs"));
+    }
+
+    #[test]
+    fn every_rlib_emits_metadata() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "leaf".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![crate::parser::RustExecutable {
+                name: "app".into(),
+                sources: vec!["src/main.rs".into()],
+            }],
+            libraries: vec![crate::parser::RustLibrary {
+                name: "math".into(),
+                sources: vec!["src/math.rs".into()],
+                crate_type: "rlib".to_string(),
+            }],
+            links: vec![crate::parser::LinkCrates {
+                target: "app".into(),
+                dependencies: vec!["math".into()],
+            }],
+            ..empty_makefile()
+        };
+        let ninja = generate(&makefile, true, None, None).unwrap();
+        assert!(ninja.contains("libmath.rlib libmath.rmeta: rustc_lib"));
+    }
+
+    #[test]
+    fn emits_adaptive_ninja_pools() {
+        let ninja = generate(&empty_makefile(), false, None, None).unwrap();
+        assert!(ninja.contains("pool codegen_pool\n  depth = "));
+        assert!(ninja.contains("pool heavy_link_pool\n  depth = "));
+        assert!(ninja.contains("  pool = heavy_link_pool"));
     }
 
     #[test]
@@ -1502,8 +1874,8 @@ mod tests {
         };
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("rule rustc_test"));
-        assert!(ninja.contains("command = env $rustc_env rustc --test $rustc_flags -o $out $in"));
-        assert!(ninja.contains("build math_tests: rustc_test tests/math.rs || libmath_lib.rlib"));
+        assert!(ninja.contains("command = env $rustc_env rustc --test $rustc_flags -o $out $sources"));
+        assert!(ninja.contains("build math_tests: rustc_test tests/math.rs | libmath_lib.rlib"));
         assert!(ninja.contains("--extern math_lib=libmath_lib.rlib -L ."));
     }
 
@@ -1666,23 +2038,39 @@ mod tests {
     }
 
     #[test]
+    fn release_host_deps_use_build_override_opt_level() {
+        let makefile = host_split_makefile();
+        let ninja = generate(&makefile, true, None, Some("wasm32-unknown-unknown")).unwrap();
+        let helper = build_block(
+            &ninja,
+            "build host/libunicode_helper.rlib host/libunicode_helper.rmeta: rustc_lib",
+        );
+        assert!(helper.contains("-C opt-level=0"));
+        let app = build_block(&ninja, "build my_app.wasm: rustc src/my_app.rs");
+        assert!(app.contains("-C opt-level=3"));
+    }
+
+    #[test]
     fn cross_compilation_partitions_proc_macro_host_deps() {
         let makefile = host_split_makefile();
         let ninja = generate(&makefile, false, None, Some("wasm32-unknown-unknown")).unwrap();
 
-        let helper = build_block(&ninja, "build host/libunicode_helper.rlib: rustc");
+        let helper = build_block(
+            &ninja,
+            "build host/libunicode_helper.rlib host/libunicode_helper.rmeta: rustc_lib",
+        );
         assert!(helper.contains("src/unicode_helper.rs"));
         assert!(!helper.contains("--target"));
 
         let ext = host_proc_macro_ext();
         let derive_line = format!(
-            "build host/libmy_derive.{ext}: rustc src/my_derive.rs || host/libunicode_helper.rlib"
+            "build host/libmy_derive.{ext}: rustc src/my_derive.rs | host/libunicode_helper.rlib"
         );
         let derive = build_block(&ninja, &derive_line);
         assert!(!derive.contains("--target"));
         assert!(derive.contains("--extern unicode_helper=host/libunicode_helper.rlib"));
 
-        let app_line = format!("build my_app.wasm: rustc src/my_app.rs || host/libmy_derive.{ext}");
+        let app_line = format!("build my_app.wasm: rustc src/my_app.rs | host/libmy_derive.{ext}");
         let app = build_block(&ninja, &app_line);
         assert!(app.contains("--target wasm32-unknown-unknown"));
         assert!(app.contains(&format!("--extern my_derive=host/libmy_derive.{ext}")));

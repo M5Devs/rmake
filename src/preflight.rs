@@ -1,5 +1,6 @@
 use crate::error::Result;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,6 +46,7 @@ struct PreflightContext<'a> {
     extern_libs: &'a [(String, PathBuf)],
     extra_lib_dirs: &'a [PathBuf],
     tmp_dir: &'a Path,
+    clean_artifacts: &'a HashMap<(String, bool), PathBuf>,
 }
 
 /// Run rustc checks on every target to catch syntax and type errors instantly,
@@ -69,6 +71,34 @@ pub fn preflight(
     extern_libs: &[(String, std::path::PathBuf)],
     extra_lib_dirs: &[std::path::PathBuf],
     include_tests: bool,
+) -> Result<()> {
+    preflight_filtered(
+        rmakefile,
+        release,
+        linker,
+        target,
+        extern_libs,
+        extra_lib_dirs,
+        include_tests,
+        &HashSet::new(),
+        &HashMap::new(),
+    )
+}
+
+/// Run a dirty-only preflight. Targets in `skip` are assumed to have valid
+/// artifacts in `clean_artifacts`; only dirty targets and their reverse
+/// dependents are checked.
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_filtered(
+    rmakefile: &parser::RMakefile,
+    release: bool,
+    linker: Option<&str>,
+    target: Option<&str>,
+    extern_libs: &[(String, std::path::PathBuf)],
+    extra_lib_dirs: &[std::path::PathBuf],
+    include_tests: bool,
+    skip: &HashSet<String>,
+    clean_artifacts: &HashMap<(String, bool), PathBuf>,
 ) -> Result<()> {
     let mut system_check = rmakefile.clone();
     parser::resolve_system_libraries(&mut system_check)?;
@@ -139,7 +169,16 @@ pub fn preflight(
 
     let host_set = generator::collect_host_deps(rmakefile, &link_deps);
     let target_set = generator::collect_target_deps(rmakefile, &link_deps, &host_set);
-    let layers = plan_layers(targets.len(), &link_deps, &name_to_idx)?;
+    let schedule = crate::scheduler::plan(
+        &targets
+            .iter()
+            .map(|(name, _, sources, _)| crate::scheduler::TargetInfo {
+                name: name.clone(),
+                sources: sources.clone(),
+            })
+            .collect::<Vec<_>>(),
+        &link_deps,
+    );
     let context = PreflightContext {
         targets: &targets,
         name_to_idx: &name_to_idx,
@@ -154,14 +193,19 @@ pub fn preflight(
         extern_libs,
         extra_lib_dirs,
         tmp_dir: &tmp_dir,
+        clean_artifacts,
     };
 
-    let result = (|| -> Result<()> {
-        for layer in &layers {
-            check_layer(&context, layer)?;
-        }
-        Ok(())
-    })();
+    if !skip.is_empty() {
+        let total = targets.len();
+        eprintln!(
+            "rmake: preflight: checking {} of {} targets ({} clean)",
+            total - skip.len().min(total),
+            total,
+            skip.len().min(total)
+        );
+    }
+    let result = check_parallel(&context, &schedule, skip);
 
     let _ = fs::remove_dir_all(&tmp_dir);
     result
@@ -169,6 +213,7 @@ pub fn preflight(
 
 /// Group targets into dependency layers. A target belongs to the layer after
 /// the deepest target it depends on; independent targets share a layer.
+#[cfg(test)]
 fn plan_layers(
     target_count: usize,
     link_deps: &HashMap<String, Vec<String>>,
@@ -224,22 +269,86 @@ fn plan_layers(
     Ok(layers)
 }
 
-/// Check every target in one independent layer concurrently.
-fn check_layer(context: &PreflightContext<'_>, layer: &[usize]) -> Result<()> {
-    let (sender, receiver) = mpsc::channel();
-    std::thread::scope(|scope| {
-        for &idx in layer {
-            let sender = sender.clone();
-            scope.spawn(move || {
-                let _ = sender.send(check_target(context, idx));
-            });
+/// Check dirty targets with a priority-queue worker pool. A target becomes
+/// ready as soon as its checked dependencies finish; independent subgraphs run
+/// concurrently without layer barriers.
+fn check_parallel(
+    context: &PreflightContext<'_>,
+    schedule: &crate::scheduler::Schedule,
+    skip: &HashSet<String>,
+) -> Result<()> {
+    let mut checked = Vec::new();
+    let mut checked_set = HashSet::new();
+    for idx in 0..context.targets.len() {
+        if !skip.contains(&context.targets[idx].0) {
+            checked.push(idx);
+            checked_set.insert(idx);
         }
-        drop(sender);
-        for _ in 0..layer.len() {
-            let result = receiver
+    }
+    if checked.is_empty() {
+        return Ok(());
+    }
+
+    let mut indegree: HashMap<usize, usize> = checked.iter().map(|&idx| (idx, 0)).collect();
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &idx in &checked {
+        let name = &context.targets[idx].0;
+        let mut seen = HashSet::new();
+        for dependency in context.link_deps.get(name).into_iter().flatten() {
+            let Some(&dep_idx) = context.name_to_idx.get(dependency.as_str()) else {
+                continue;
+            };
+            if checked_set.contains(&dep_idx) && seen.insert(dep_idx) {
+                children.entry(dep_idx).or_default().push(idx);
+                *indegree.get_mut(&idx).unwrap() += 1;
+            }
+        }
+    }
+
+    let mut ready: BinaryHeap<(u64, Reverse<usize>)> = BinaryHeap::new();
+    for &idx in &checked {
+        if indegree[&idx] == 0 {
+            ready.push((schedule.weight(&context.targets[idx].0), Reverse(idx)));
+        }
+    }
+
+    let max_workers = crate::resources::Resources::detect().jobs;
+    let (sender, receiver) = mpsc::channel();
+    let mut finished = 0;
+    std::thread::scope(|scope| -> Result<()> {
+        let mut running = 0;
+        while finished < checked.len() {
+            while running < max_workers {
+                let Some((_, Reverse(idx))) = ready.pop() else {
+                    break;
+                };
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    let _ = sender.send((idx, check_target(context, idx)));
+                });
+                running += 1;
+            }
+            if running == 0 {
+                bail!("circular dependency detected among targets");
+            }
+            let (idx, result) = receiver
                 .recv()
                 .map_err(|_| anyhow!("preflight worker channel closed unexpectedly"))?;
+            running -= 1;
+            finished += 1;
             result?;
+            if let Some(dependents) = children.get(&idx) {
+                for &child in dependents {
+                    let value = indegree.get_mut(&child).unwrap();
+                    *value -= 1;
+                    if *value == 0 {
+                        ready.push((
+                            schedule.weight(&context.targets[child].0),
+                            Reverse(child),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     })
@@ -366,11 +475,22 @@ fn extern_args_for(context: &PreflightContext<'_>, name: &str, host_mode: bool) 
                 || (context.host_set.contains(dep.as_str())
                     && !context.target_set.contains(dep.as_str()));
             let dep_internal = generator::internal_crate_name(context.rmakefile, dep);
-            let dep_path = if dep_is_host {
-                host_artifact_path(context.tmp_dir, &dep_internal, dep_kind, dep_crate_type)
-            } else {
-                metadata_path(context.tmp_dir, &dep_internal, dep_kind)
-            };
+            let dep_path = context
+                .clean_artifacts
+                .get(&(dep.clone(), dep_is_host))
+                .cloned()
+                .unwrap_or_else(|| {
+                    if dep_is_host {
+                        host_artifact_path(
+                            context.tmp_dir,
+                            &dep_internal,
+                            dep_kind,
+                            dep_crate_type,
+                        )
+                    } else {
+                        metadata_path(context.tmp_dir, &dep_internal, dep_kind)
+                    }
+                });
             extern_args.push(format!("{}={}", alias, dep_path.display()));
         } else if context.extern_libs.iter().any(|(n, _)| n == dep) {
             extern_args.push(alias.to_string());

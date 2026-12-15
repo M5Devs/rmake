@@ -257,6 +257,32 @@ generation. For large projects:
 `rustc` flags (e.g., `-A dead_code`, `-D warnings`, `--cfg feature`),
 giving fine-grained control without affecting other targets.
 
+## Ruffle Web Player: Real-World Benchmark (v0.8.0)
+
+Same project and machine as the v0.7 benchmark below, with a clean Cargo
+`target/` and a clean RMake `.rmake/` directory. Host build dependencies now
+use Cargo's `build-override` policy (`-C opt-level=0`), and release builds do
+not enable incremental compilation by default.
+
+| Tool | Cold build | `ruffle_web.wasm` |
+|------|------------|-------------------|
+| Cargo 1.100.1 | **162 s** | 18,093,397 B |
+| RMake 0.8.0 | **161 s** | 20,250,547 B |
+
+The second RMake invocation is a true no-op (`ninja: no work to do.`). The
+remaining size difference comes from the web build's `target-cpu=mvp` flag;
+Cargo's direct build uses the target default.
+
+### What changed from v0.7
+
+| Change | Effect |
+|--------|--------|
+| Host build deps at `-C opt-level=0` | Removed ~50 s of unnecessary host codegen |
+| `codegen-units=16` for dependencies | Keeps LLVM workers busy without oversubscribing 4 cores |
+| `.rmeta` + `.rlib` from one `rustc` | Dependents start as soon as metadata exists |
+| Release incremental off by default | Stable flags between cold and no-op builds |
+| Dirty-only pre-flight | Type-checks only changed crates and their dependents |
+
 ## Ruffle Web Player: Real-World Benchmark (v0.7.0)
 
 The benchmark above uses a three-crate project. This section repeats the

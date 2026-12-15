@@ -8,8 +8,10 @@ pub fn execute(build_file: &str) -> Result<()> {
 
 /// Invoke `ninja -f <build_file> <targets...>` and surface any failure.
 pub fn execute_targets(build_file: &str, targets: &[String]) -> Result<()> {
+    let resources = crate::resources::Resources::detect();
     let mut command = Command::new("ninja");
     command.arg("-f").arg(build_file);
+    command.arg("-j").arg(resources.jobs.to_string());
     for target in targets {
         command.arg(target);
     }

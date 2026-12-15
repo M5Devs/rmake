@@ -1,5 +1,7 @@
 use crate::error::Result;
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::build_script;
@@ -13,11 +15,10 @@ use crate::parser;
 use crate::preflight;
 use crate::profiler;
 use crate::scaffold;
-use std::path::PathBuf;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "0.7.0";
+const VERSION: &str = "0.8.0";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",
@@ -755,12 +756,22 @@ fn cache_profile(release: bool, target: Option<&str>) -> String {
     )
 }
 
+/// A cache key plus how it was resolved. Metadata hits mean the source did
+/// not change, so an existing artifact can be left untouched (preserving its
+/// mtime for ninja's implicit dependency checks).
+#[derive(Debug, Clone)]
+struct LibraryCacheKey {
+    name: String,
+    hash: String,
+    source: cache::CompileKeySource,
+}
+
 /// Resolve cache keys for every cacheable library in the project.
 fn library_cache_keys(
     rmakefile: &parser::RMakefile,
     edition: &str,
     profile: &str,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<LibraryCacheKey>> {
     let cache = cache::Cache::new()?;
     let mut keys = Vec::new();
     for library in rmakefile
@@ -776,32 +787,199 @@ fn library_cache_keys(
             &compile_options_for(&library.name, rmakefile),
             profile,
         )?;
-        keys.push((library.name.clone(), key.hash));
+        keys.push(LibraryCacheKey {
+            name: library.name.clone(),
+            hash: key.hash,
+            source: key.source,
+        });
     }
     Ok(keys)
 }
 
 /// Restore cached rlibs before ninja runs so unchanged libraries are skipped.
-fn restore_cached_libraries(keys: &[(String, String)]) -> Result<()> {
+/// A metadata hit with an existing artifact is left alone; copying it would
+/// refresh its mtime and dirty every dependent.
+fn restore_cached_libraries(keys: &[LibraryCacheKey]) -> Result<()> {
     let cache = cache::Cache::new()?;
-    for (name, hash) in keys {
-        let output = format!("lib{name}.rlib");
-        cache.restore_library(name, hash, Path::new(&output))?;
+    for key in keys {
+        let output = format!("lib{}.rlib", key.name);
+        if key.source == cache::CompileKeySource::Metadata && Path::new(&output).is_file() {
+            continue;
+        }
+        cache.restore_library(&key.name, &key.hash, Path::new(&output))?;
     }
     Ok(())
 }
 
 /// Store freshly built rlibs after ninja runs. Libraries that were not part of
 /// this build are simply absent and are skipped.
-fn store_cached_libraries(keys: &[(String, String)]) -> Result<()> {
+fn store_cached_libraries(keys: &[LibraryCacheKey]) -> Result<()> {
     let cache = cache::Cache::new()?;
-    for (name, hash) in keys {
-        let built = format!("lib{name}.rlib");
+    for key in keys {
+        let built = format!("lib{}.rlib", key.name);
         if Path::new(&built).is_file() {
-            cache.store_library(name, hash, Path::new(&built))?;
+            cache.store_library(&key.name, &key.hash, Path::new(&built))?;
         }
     }
     Ok(())
+}
+
+/// Targets that can be skipped during dirty-only preflight, plus the
+/// already-built artifacts their dependents should use.
+struct DirtyPlan {
+    skip: HashSet<String>,
+    clean_artifacts: HashMap<(String, bool), PathBuf>,
+}
+
+impl DirtyPlan {
+    fn skips_everything(&self, rmakefile: &parser::RMakefile) -> bool {
+        let total = rmakefile.libraries.len()
+            + rmakefile.executables.len()
+            + rmakefile.tests.len();
+        total > 0 && self.skip.len() == total
+    }
+}
+
+fn merge_link_deps(rmakefile: &parser::RMakefile) -> HashMap<String, Vec<String>> {
+    let mut link_deps: HashMap<String, Vec<String>> = HashMap::new();
+    for link in &rmakefile.links {
+        link_deps
+            .entry(link.target.clone())
+            .or_default()
+            .extend(link.dependencies.iter().cloned());
+    }
+    for deps in link_deps.values_mut() {
+        deps.sort();
+        deps.dedup();
+    }
+    link_deps
+}
+
+fn source_is_newer(sources: &[String], output: &Path) -> bool {
+    let Ok(output_time) = fs::metadata(output).and_then(|metadata| metadata.modified()) else {
+        return true;
+    };
+    sources.iter().any(|source| {
+        fs::metadata(source)
+            .and_then(|metadata| metadata.modified())
+            .map(|modified| modified > output_time)
+            .unwrap_or(true)
+    })
+}
+
+fn library_artifact(
+    library: &parser::RustLibrary,
+    target: Option<&str>,
+    host: bool,
+) -> PathBuf {
+    let prefix = if host { "host/" } else { "" };
+    if library.crate_type == "cdylib" {
+        if target.is_some_and(|triple| triple.starts_with("wasm32")) && !host {
+            return PathBuf::from(format!("{}{}.wasm", prefix, library.name));
+        }
+        return PathBuf::from(format!(
+            "{}lib{}.{}",
+            prefix,
+            library.name,
+            generator::host_proc_macro_ext()
+        ));
+    }
+    if library.crate_type == "proc-macro" {
+        return PathBuf::from(format!(
+            "{}lib{}.{}",
+            prefix,
+            library.name,
+            generator::host_proc_macro_ext()
+        ));
+    }
+    PathBuf::from(format!("{}lib{}.rlib", prefix, library.name))
+}
+
+/// Compute directly dirty targets from cache/artifact state, then add every
+/// reverse dependent. Clean libraries are mapped to their existing artifacts
+/// so preflight can type-check dirty crates without rebuilding the world.
+fn dirty_plan(
+    rmakefile: &parser::RMakefile,
+    target: Option<&str>,
+    keys: &[LibraryCacheKey],
+) -> Result<DirtyPlan> {
+    let cache = cache::Cache::new()?;
+    let link_deps = merge_link_deps(rmakefile);
+    let mut dirty = HashSet::new();
+
+    for library in &rmakefile.libraries {
+        let cached = keys.iter().any(|key| {
+            key.name == library.name && cache.cache_path(&key.name, &key.hash).is_file()
+        });
+        let artifact = library_artifact(library, target, false);
+        let host_artifact = library_artifact(library, target, true);
+        if !cached || (!artifact.exists() && !host_artifact.exists()) {
+            dirty.insert(library.name.clone());
+        }
+    }
+    for executable in &rmakefile.executables {
+        if source_is_newer(&executable.sources, Path::new(&executable.name)) {
+            dirty.insert(executable.name.clone());
+        }
+    }
+    for test in &rmakefile.tests {
+        if source_is_newer(&test.sources, Path::new(&test.name)) {
+            dirty.insert(test.name.clone());
+        }
+    }
+
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (target_name, deps) in &link_deps {
+        for dependency in deps {
+            dependents
+                .entry(dependency.as_str())
+                .or_default()
+                .push(target_name.as_str());
+        }
+    }
+    let mut queue: VecDeque<String> = dirty.iter().cloned().collect();
+    while let Some(name) = queue.pop_front() {
+        if let Some(children) = dependents.get(name.as_str()) {
+            for child in children {
+                if dirty.insert((*child).to_string()) {
+                    queue.push_back((*child).to_string());
+                }
+            }
+        }
+    }
+
+    let declared: HashSet<String> = rmakefile
+        .libraries
+        .iter()
+        .map(|library| library.name.clone())
+        .chain(rmakefile.executables.iter().map(|target| target.name.clone()))
+        .chain(rmakefile.tests.iter().map(|target| target.name.clone()))
+        .collect();
+    let skip: HashSet<String> = declared.difference(&dirty).cloned().collect();
+    let host_set = generator::collect_host_deps(rmakefile, &link_deps);
+    let target_set = generator::collect_target_deps(rmakefile, &link_deps, &host_set);
+    let mut clean_artifacts = HashMap::new();
+    for library in &rmakefile.libraries {
+        if !skip.contains(&library.name) {
+            continue;
+        }
+        let target_artifact = library_artifact(library, target, false);
+        if target_artifact.is_file() {
+            clean_artifacts.insert((library.name.clone(), false), target_artifact.clone());
+        }
+        if host_set.contains(&library.name) {
+            let host_artifact = library_artifact(library, target, true);
+            if host_artifact.is_file() {
+                clean_artifacts.insert((library.name.clone(), true), host_artifact);
+            }
+        } else if !target_set.contains(&library.name) {
+            clean_artifacts.insert((library.name.clone(), true), target_artifact);
+        }
+    }
+    Ok(DirtyPlan {
+        skip,
+        clean_artifacts,
+    })
 }
 
 fn run_build(
@@ -819,23 +997,28 @@ fn run_build(
     // picked up as pre-built externs (that would shadow the fresh artifact).
     let extern_libs = discover_extern_libs_excluding(&rmakefile);
 
-    if !skip_preflight {
-        preflight::preflight(
-            &rmakefile,
-            release,
-            linker,
-            target,
-            &extern_libs,
-            &[PathBuf::from(".")],
-            false,
-        )?;
-    }
-    maybe_log_linker_autodetection(linker);
-
     let edition = edition_of(&rmakefile);
     let profile = cache_profile(release, target);
     let keys = library_cache_keys(&rmakefile, edition, &profile)?;
     restore_cached_libraries(&keys)?;
+
+    if !skip_preflight {
+        let plan = dirty_plan(&rmakefile, target, &keys)?;
+        if !plan.skips_everything(&rmakefile) {
+            preflight::preflight_filtered(
+                &rmakefile,
+                release,
+                linker,
+                target,
+                &extern_libs,
+                &[PathBuf::from(".")],
+                false,
+                &plan.skip,
+                &plan.clean_artifacts,
+            )?;
+        }
+    }
+    maybe_log_linker_autodetection(linker);
 
     let ninja = generator::generate(&rmakefile, release, linker, target)?;
     std::fs::write(NINJA_FILE, ninja)?;

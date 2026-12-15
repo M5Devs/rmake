@@ -70,6 +70,11 @@ impl Cache {
         self.libs_dir().join(format!("{crate_name}-{hash}.rlib"))
     }
 
+    /// Returns the cached metadata path matching `cache_path`.
+    pub fn cache_meta_path(&self, crate_name: &str, hash: &str) -> PathBuf {
+        self.libs_dir().join(format!("{crate_name}-{hash}.rmeta"))
+    }
+
     /// Returns the metadata path for a source fingerprint.
     pub fn meta_path(&self, crate_name: &str, fingerprint: &str) -> PathBuf {
         self.meta_dir()
@@ -113,13 +118,15 @@ impl Cache {
     /// keeps ninja from treating a freshly restored artifact as out of date.
     pub fn restore_library(&self, crate_name: &str, hash: &str, output: &Path) -> Result<bool> {
         let cached = self.cache_path(crate_name, hash);
-        if !cached.exists() {
+        let cached_meta = self.cache_meta_path(crate_name, hash);
+        if !cached.exists() || !cached_meta.exists() {
             return Ok(false);
         }
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::copy(&cached, output)?;
+        fs::copy(&cached_meta, output.with_extension("rmeta"))?;
         Ok(true)
     }
 
@@ -135,6 +142,10 @@ impl Cache {
             fs::create_dir_all(parent)?;
         }
         fs::copy(built, &cached)?;
+        let built_meta = built.with_extension("rmeta");
+        if built_meta.exists() {
+            fs::copy(built_meta, self.cache_meta_path(crate_name, hash))?;
+        }
         Ok(true)
     }
 
@@ -399,6 +410,7 @@ mod tests {
         let cache = Cache::new_in(dir.clone())?;
         let built = dir.join("libmy_utils.rlib");
         fs::write(&built, b"fake-rlib-content")?;
+        fs::write(built.with_extension("rmeta"), b"fake-rmeta-content")?;
 
         assert!(cache.store_library("my_utils", "abc123", &built)?);
         assert!(!cache.store_library("my_utils", "abc123", &built)?); // already cached
@@ -406,6 +418,10 @@ mod tests {
         let output = dir.join("restored.rlib");
         assert!(cache.restore_library("my_utils", "abc123", &output)?);
         assert_eq!(fs::read(&output)?, b"fake-rlib-content");
+        assert_eq!(
+            fs::read(output.with_extension("rmeta"))?,
+            b"fake-rmeta-content"
+        );
 
         assert!(!cache.restore_library("my_utils", "missing", &output)?);
 
