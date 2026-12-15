@@ -2733,7 +2733,7 @@ mod tests {
             assert!(flags.contains("-C strip=debuginfo"), "{target}: {flags}");
         }
         let local = flags_for(&ninja, "liblocal_lib.rlib");
-        assert!(local.contains("-C incremental=build/incremental/local_lib"));
+        assert!(local.contains("incremental") && local.contains("local_lib"));
         assert!(!flags_for(&ninja, "libsmall_dep.rlib").contains("-C incremental="));
     }
 

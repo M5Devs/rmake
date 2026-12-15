@@ -53,6 +53,12 @@ def main():
         # 3. Use bootstrap binary to build the final production release
         print("==> Building production rmake via RMakefile...")
         subprocess.run([os.path.join(".", bootstrap_bin), "build", "--release"], check=True)
+        # rustc may write an extensionless PE image even when the requested
+        # output ends in .exe. Normalize the name before the CLI tests run.
+        if sys.platform == "win32" and not os.path.exists(final_bin):
+            extensionless = os.path.join(".", "rmake")
+            if os.path.exists(extensionless):
+                os.replace(extensionless, final_bin)
 
         # 4. Optional test suite run. CLI integration tests invoke ./rmake, so
         # the production binary must exist before the test suite starts.
