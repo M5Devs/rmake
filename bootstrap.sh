@@ -1,28 +1,50 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")"
+echo "==> [RMake Bootstrap] Starting zero-dependency bootstrap..."
 
+# 1. Early toolchain checks (Fail-Fast)
 if ! command -v rustc >/dev/null 2>&1; then
-    echo "error: rustc not found in PATH" >&2
+    echo >&2 "error: 'rustc' not found in PATH."
+    echo >&2 "Please install Rust toolchain: https://rustup.rs"
     exit 1
 fi
 
-run_tests=false
-if [ "${1:-}" = "--test" ]; then
-    run_tests=true
+if ! command -v ninja >/dev/null 2>&1; then
+    echo >&2 "error: 'ninja' not found in PATH."
+    echo >&2 "Please install ninja-build:"
+    echo >&2 "  - Ubuntu/Debian: sudo apt install ninja-build"
+    echo >&2 "  - Arch Linux:    sudo pacman -S ninja"
+    echo >&2 "  - Fedora:        sudo dnf install ninja-build"
+    echo >&2 "  - macOS:         brew install ninja"
+    exit 1
 fi
 
-echo "==> Bootstrapping rmake with rustc"
-rustc --edition 2021 -D warnings -C debuginfo=0 src/main.rs -o rmake-bootstrap
+# Automatic cleanup on exit (even on failure/Ctrl+C)
+cleanup() {
+    rm -f rmake-bootstrap rmake-tests
+}
+trap cleanup EXIT
 
-echo "==> Building the full release binary with rmake"
+RUN_TESTS=false
+if [[ "${1:-}" == "--test" ]]; then
+    RUN_TESTS=true
+fi
+
+# 2. Build temporary bootstrap compiler
+echo "==> Compiling rmake-bootstrap via rustc..."
+rustc --edition 2021 src/main.rs -o rmake-bootstrap -D warnings
+
+# 3. Optional test suite run
+if [ "$RUN_TESTS" = true ]; then
+    echo "==> Compiling and running self-hosted test suite..."
+    rustc --test --edition 2021 src/main.rs -o rmake-tests -D warnings
+    ./rmake-tests
+    echo "==> All tests passed successfully!"
+fi
+
+# 4. Use bootstrap binary to build the final production release
+echo "==> Building production rmake via RMakefile..."
 ./rmake-bootstrap build --release
 
-if [ "$run_tests" = true ]; then
-    echo "==> Compiling and running the test suite"
-    rustc --edition 2021 -D warnings --test src/main.rs -o rmake-tests
-    ./rmake-tests
-fi
-
-echo "==> Done: $(pwd)/rmake"
+echo "==> [RMake Bootstrap] Success! Production binary ready: ./rmake"
