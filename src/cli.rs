@@ -19,7 +19,7 @@ use crate::scaffold;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.2.0";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",
@@ -137,7 +137,13 @@ Options:
       --force            Overwrite an existing output file
       --print            Print the generated RMakefile to stdout instead of writing it
       --convert-build-rs Convert build.rs into declarative RMake directives
+      --target <TARGET>  Cross-compile target triple [default: host triple]
+      --workspace        Convert every workspace member reachable from the root
   -h, --help             Print help
+
+Without --target the host triple is used, so native workspaces build out of
+the box. Features are unified across the resolve graph and [build-dependencies]
+are compiled for the host and linked into the matching build scripts.
 ";
 
 const CONVERT_BUILD_RS_HELP: &str = "\

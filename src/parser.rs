@@ -57,6 +57,18 @@ pub struct LinkCrates {
     pub dependencies: Vec<String>,
 }
 
+/// A single `target_build_dependencies(<target> PRIVATE <dep1> <dep2> ...)`
+/// declaration.
+///
+/// Cargo compiles a package's `build.rs` against that package's
+/// `[build-dependencies]`. The listed crates are host artifacts: RMake builds
+/// them for the host architecture and passes `--extern` to the build script.
+#[derive(Debug, Clone, Default)]
+pub struct BuildDependencies {
+    pub target: String,
+    pub dependencies: Vec<String>,
+}
+
 /// A single `target_compile_options(<target> PRIVATE <flags...>)` declaration.
 ///
 /// Flags are stored per target and forwarded verbatim to the `rustc`
@@ -236,6 +248,7 @@ pub struct RMakefile {
     pub c_libraries: Vec<CLibrary>,
     pub cpp_libraries: Vec<CppLibrary>,
     pub links: Vec<LinkCrates>,
+    pub build_dependencies: Vec<BuildDependencies>,
     pub compile_options: Vec<CompileOptions>,
     pub target_envs: Vec<TargetEnv>,
     pub target_linkers: Vec<TargetLinker>,
@@ -449,6 +462,11 @@ pub fn parse(content: &str) -> Result<RMakefile> {
             }
             "target_link_crates" => {
                 makefile.links.push(parse_link_crates(args, lineno + 1)?);
+            }
+            "target_build_dependencies" => {
+                makefile
+                    .build_dependencies
+                    .push(parse_build_dependencies(args, lineno + 1)?);
             }
             "target_compile_options" => {
                 makefile
@@ -1205,6 +1223,17 @@ fn parse_link_crates(args: &str, lineno: usize) -> Result<LinkCrates> {
     Ok(LinkCrates {
         target: tokens[0].to_string(),
         dependencies,
+    })
+}
+
+fn parse_build_dependencies(args: &str, lineno: usize) -> Result<BuildDependencies> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.len() < 3 || tokens[1] != "PRIVATE" {
+        bail!("expected '<target> PRIVATE <dep1> <dep2> ...' at line {lineno}");
+    }
+    Ok(BuildDependencies {
+        target: tokens[0].to_string(),
+        dependencies: tokens[2..].iter().map(|token| token.to_string()).collect(),
     })
 }
 
@@ -2095,6 +2124,22 @@ target_link_crates(math_tests PRIVATE math_lib)
 ";
         let makefile = parse(content).unwrap();
         assert!(validate_references(&makefile, &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_build_dependencies() {
+        let content = "\
+add_rust_library(slotmap SOURCES src/lib.rs)
+target_build_script(slotmap SOURCES build.rs)
+target_build_dependencies(slotmap PRIVATE version_check)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.build_dependencies.len(), 1);
+        assert_eq!(makefile.build_dependencies[0].target, "slotmap");
+        assert_eq!(
+            makefile.build_dependencies[0].dependencies,
+            vec!["version_check".to_string()]
+        );
     }
 
     #[test]

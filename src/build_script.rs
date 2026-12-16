@@ -67,6 +67,268 @@ impl BuildScriptOutput {
     }
 }
 
+/// Compile every `[build-dependencies]` crate for the host.
+///
+/// Cargo links `build.rs` against the package's build dependencies. RMake
+/// compiles that closure into `host/lib<crate>.rlib` before any build script
+/// runs, then hands the artifacts to `rustc --extern`. The paths match the ones
+/// Ninja emits for host libraries, so a following `rmake build` reuses them
+/// instead of compiling the same crates twice.
+///
+/// Returns crate name (underscored) -> artifact path, relative to the project
+/// root.
+/// Compile `[build-dependencies]` for the host and return their artifacts.
+///
+/// Build scripts link these crates with `--extern`, so every artifact must
+/// exist before the script that needs it runs. A build dependency can itself
+/// have a build script (`target-lexicon` generates code into `OUT_DIR`), which
+/// is run on demand before the crate is compiled.
+pub fn ensure_host_dependencies(
+    rmakefile: &RMakefile,
+    root: &Path,
+    release: bool,
+    host: &str,
+    outputs: &mut Vec<BuildScriptOutput>,
+    artifacts: &mut HashMap<String, String>,
+    targets: &[String],
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut stack = Vec::new();
+    for target in targets {
+        compile_build_dependency(
+            target,
+            rmakefile,
+            root,
+            release,
+            host,
+            outputs,
+            artifacts,
+            &mut stack,
+        )?;
+    }
+    Ok(())
+}
+
+fn compile_build_dependency(
+    name: &str,
+    rmakefile: &RMakefile,
+    root: &Path,
+    release: bool,
+    host: &str,
+    outputs: &mut Vec<BuildScriptOutput>,
+    artifacts: &mut HashMap<String, String>,
+    stack: &mut Vec<String>,
+) -> Result<String> {
+    if let Some(artifact) = artifacts.get(name) {
+        return Ok(artifact.clone());
+    }
+    if stack.iter().any(|entry| entry == name) {
+        bail!(
+            "cyclic build-dependency graph: {} -> {name}",
+            stack.join(" -> ")
+        );
+    }
+    let library = rmakefile
+        .libraries
+        .iter()
+        .find(|library| library.name == name)
+        .ok_or_else(|| anyhow!("build dependency '{name}' has no add_rust_library target"))?;
+
+    stack.push(name.to_string());
+    let mut dependencies: Vec<String> = rmakefile
+        .build_dependencies
+        .iter()
+        .filter(|entry| entry.target == name)
+        .flat_map(|entry| entry.dependencies.iter().cloned())
+        .chain(
+            rmakefile
+                .links
+                .iter()
+                .filter(|link| link.target == name)
+                .flat_map(|link| link.dependencies.iter().cloned()),
+        )
+        .collect();
+    dependencies.sort();
+    dependencies.dedup();
+    let mut externs: HashMap<String, String> = HashMap::new();
+    for dependency in &dependencies {
+        let artifact = compile_build_dependency(
+            dependency,
+            rmakefile,
+            root,
+            release,
+            host,
+            outputs,
+            artifacts,
+            stack,
+        )?;
+        let dependency_library = rmakefile
+            .libraries
+            .iter()
+            .find(|library| &library.name == dependency);
+        let key = dependency_library
+            .map(crate_name_of)
+            .unwrap_or_else(|| dependency.replace('-', "_"));
+        externs.insert(key, artifact);
+    }
+
+    if let Some(script) = rmakefile
+        .build_scripts
+        .iter()
+        .find(|script| script.target == name)
+    {
+        if !outputs.iter().any(|output| output.target == name) {
+            let features = target_features(rmakefile, name);
+            let envs = target_envs(rmakefile, name);
+            let edition = Some(crate::generator::target_edition(
+                rmakefile,
+                name,
+                default_edition(rmakefile),
+            ));
+            let output = run_one(
+                script, root, release, host, host, &features, &envs, &externs, edition,
+            )?;
+            outputs.push(output);
+        }
+    }
+
+    let script_output = outputs.iter().find(|output| output.target == name);
+    let artifact = compile_host_library(rmakefile, library, root, &externs, script_output)?;
+    artifacts.insert(name.to_string(), artifact.clone());
+    stack.pop();
+    Ok(artifact)
+}
+
+/// Rustc crate name: hyphens become underscores.
+fn crate_name_of(library: &crate::parser::RustLibrary) -> String {
+    library.name.replace('-', "_")
+}
+
+fn compile_host_library(
+    rmakefile: &RMakefile,
+    library: &crate::parser::RustLibrary,
+    root: &Path,
+    externs: &HashMap<String, String>,
+    script: Option<&BuildScriptOutput>,
+) -> Result<String> {
+    let artifact = crate::generator::host_library_output(library);
+    if let Some(parent) = root.join(&artifact).parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let stamp_path = root.join(&artifact).with_extension("flags");
+    let edition = crate::generator::target_edition(
+        rmakefile,
+        &library.name,
+        default_edition(rmakefile),
+    );
+    let features = target_features(rmakefile, &library.name);
+    let mut flags: Vec<String> = vec![
+        "--edition".into(),
+        edition.into(),
+    ];
+    // `HOST_FLAGS` is a shell fragment for Ninja; rustc needs the split form.
+    flags.extend(
+        crate::generator::HOST_FLAGS
+            .split_whitespace()
+            .map(str::to_string),
+    );
+    flags.extend([
+        "-C".into(),
+        "codegen-units=1".into(),
+        "--crate-type".into(),
+        library.crate_type.clone(),
+        "--crate-name".into(),
+        crate_name_of(library),
+        "--cap-lints".into(),
+        "allow".into(),
+    ]);
+    for feature in &features {
+        flags.push("--cfg".into());
+        flags.push(format!("feature=\"{feature}\""));
+    }
+    // The crate's own build script may have emitted cfgs and generated code in
+    // `OUT_DIR` (`env!("OUT_DIR")` / `include!`), so both have to be visible.
+    if let Some(script) = script {
+        for cfg in &script.cfgs {
+            flags.push("--cfg".into());
+            flags.push(cfg.clone());
+        }
+    }
+    if library.crate_type == "proc-macro" {
+        flags.push("--extern".into());
+        flags.push("proc_macro".into());
+    }
+    if !externs.is_empty() {
+        flags.push("-L".into());
+        flags.push("dependency=host".into());
+        let mut names: Vec<&String> = externs.keys().collect();
+        names.sort();
+        for name in names {
+            flags.push("--extern".into());
+            flags.push(format!("{name}={}", externs[name]));
+        }
+    }
+    if library.crate_type == "rlib" {
+        flags.push("--emit".into());
+        flags.push(format!(
+            "metadata={},link",
+            crate::generator::metadata_output(library, true)
+        ));
+    }
+    let signature = flags.join(" ");
+
+    let up_to_date = root.join(&artifact).is_file()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(signature.as_str())
+        && library
+            .sources
+            .iter()
+            .all(|source| {
+                let source = root.join(source);
+                fs::metadata(&source)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .zip(
+                        fs::metadata(root.join(&artifact))
+                            .and_then(|metadata| metadata.modified())
+                            .ok(),
+                    )
+                    .map(|(source, artifact)| source <= artifact)
+                    .unwrap_or(false)
+            });
+    if up_to_date {
+        return Ok(artifact);
+    }
+
+    let mut command = Command::new("rustc");
+    command.current_dir(root);
+    if let Some(script) = script {
+        command.env(
+            "OUT_DIR",
+            crate::build_script::absolute_out_dir(&script.out_dir),
+        );
+        for (name, value) in &script.env {
+            command.env(name, value);
+        }
+    }
+    command.args(&flags);
+    command.args(&library.sources);
+    command.arg("-o").arg(&artifact);
+    let output = command
+        .output()
+        .map_err(|error| anyhow!("failed to execute rustc for build dependency: {error}"))?;
+    if !output.status.success() {
+        bail!(
+            "failed to compile build dependency '{}':\n{}",
+            library.name,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fs::write(&stamp_path, &signature)?;
+    Ok(artifact)
+}
+
 /// Compile and execute every declared build script in the current directory.
 pub fn execute_all(rmakefile: &mut RMakefile, release: bool, target: Option<&str>) -> Result<()> {
     let root = std::env::current_dir()?;
@@ -99,7 +361,42 @@ pub fn execute_all_in(
         .filter(|output| !script_targets.contains(output.target.as_str()))
         .collect();
     let host_targets = host_targets(rmakefile);
+    let mut host_artifacts: HashMap<String, String> = HashMap::new();
     for script in &rmakefile.build_scripts {
+        let declared: Vec<String> = rmakefile
+            .build_dependencies
+            .iter()
+            .filter(|entry| entry.target == script.target)
+            .flat_map(|entry| entry.dependencies.iter().cloned())
+            .collect();
+        ensure_host_dependencies(
+            rmakefile,
+            root,
+            release,
+            &host,
+            &mut outputs,
+            &mut host_artifacts,
+            &declared,
+        )?;
+        let build_deps: HashMap<String, String> = declared
+            .iter()
+            .filter_map(|dependency| {
+                let library = rmakefile
+                    .libraries
+                    .iter()
+                    .find(|library| &library.name == dependency);
+                let key = library
+                    .map(crate_name_of)
+                    .unwrap_or_else(|| dependency.replace('-', "_"));
+                host_artifacts
+                    .get(dependency)
+                    .map(|artifact| (key, artifact.clone()))
+            })
+            .collect();
+        // A dependency's own build script may already have run on demand.
+        if outputs.iter().any(|output| output.target == script.target) {
+            continue;
+        }
         let features = target_features(rmakefile, &script.target);
         let envs = target_envs(rmakefile, &script.target);
         let script_triple = if host_targets.contains(&script.target) {
@@ -115,6 +412,12 @@ pub fn execute_all_in(
             &host,
             &features,
             &envs,
+            &build_deps,
+            Some(crate::generator::target_edition(
+                rmakefile,
+                &script.target,
+                default_edition(rmakefile),
+            )),
         )?);
     }
     rmakefile.build_script_outputs = outputs;
@@ -140,6 +443,8 @@ fn run_one(
     host_triple: &str,
     features: &[String],
     package_envs: &[(String, String)],
+    build_deps: &HashMap<String, String>,
+    edition: Option<&str>,
 ) -> Result<BuildScriptOutput> {
     let source = root.join(&script.source);
     if !source.is_file() {
@@ -149,9 +454,14 @@ fn run_one(
             script.target
         );
     }
-    let manifest_dir = source
-        .parent()
-        .map(Path::to_path_buf)
+    // `CARGO_MANIFEST_DIR` is the crate root, which is not always the build
+    // script's own directory (`rustversion` ships `build/build.rs`).
+    let manifest_dir = package_envs
+        .iter()
+        .find(|(name, _)| name == "CARGO_MANIFEST_DIR")
+        .map(|(_, value)| Path::new(value).to_path_buf())
+        .filter(|path| path.is_dir())
+        .or_else(|| source.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| root.to_path_buf());
     let manifest_dir = fs::canonicalize(&manifest_dir).unwrap_or(manifest_dir);
 
@@ -196,10 +506,13 @@ fn run_one(
     compile_build_script(
         &source,
         &binary,
+        root,
         target_triple,
         &script.target,
         features,
         package_envs,
+        build_deps,
+        edition,
     )?;
     let output = run_build_script(
         &binary,
@@ -484,21 +797,35 @@ fn unescape(value: &str) -> String {
 fn compile_build_script(
     source: &Path,
     binary: &Path,
+    root: &Path,
     target_triple: &str,
     target_name: &str,
     features: &[String],
     package_envs: &[(String, String)],
+    build_deps: &HashMap<String, String>,
+    edition: Option<&str>,
 ) -> Result<()> {
     let mut command = Command::new("rustc");
     command
+        .current_dir(root)
         .arg("--edition")
-        .arg("2021")
+        .arg(edition.unwrap_or("2021"))
         .arg(source)
         .arg("-o")
         .arg(binary)
         .arg("--cap-lints")
         .arg("allow")
         .env("CARGO_PKG_NAME", target_name);
+    if !build_deps.is_empty() {
+        command.arg("-L").arg("dependency=host");
+        let mut names: Vec<&String> = build_deps.keys().collect();
+        names.sort();
+        for name in names {
+            command
+                .arg("--extern")
+                .arg(format!("{name}={}", build_deps[name]));
+        }
+    }
     for feature in features {
         command.arg("--cfg").arg(format!("feature=\"{feature}\""));
     }
@@ -705,6 +1032,15 @@ fn active_features() -> Vec<String> {
     features
 }
 
+/// Edition used for targets without a `target_edition` override.
+fn default_edition(rmakefile: &RMakefile) -> &str {
+    rmakefile
+        .project
+        .as_ref()
+        .map(|project| project.edition.as_str())
+        .unwrap_or("2021")
+}
+
 fn sanitize_name(name: &str) -> String {
     name.chars()
         .map(|character| {
@@ -816,6 +1152,81 @@ mod tests {
         assert!(fs::read_to_string(generated)
             .unwrap()
             .contains("Hello from build.rs!"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiles_build_dependencies_and_links_them_into_the_script() {
+        let dir = temp_dir("build-deps");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn greeting() -> &'static str { \"hi from dep\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n\
+             println!(\"cargo:rustc-cfg=dep_value={}\", helper_dep::greeting());\n\
+             }\n",
+        )
+        .unwrap();
+        let mut makefile = RMakefile::default();
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "helper_dep".to_string(),
+            sources: vec!["src/lib.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        makefile
+            .build_dependencies
+            .push(crate::parser::BuildDependencies {
+                target: "demo".to_string(),
+                dependencies: vec!["helper_dep".to_string()],
+            });
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        let output = &makefile.build_script_outputs[0];
+        assert_eq!(output.cfgs, vec!["dep_value=hi from dep"]);
+        assert!(dir.join("host/libhelper_dep.rlib").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_cyclic_build_dependencies() {
+        let dir = temp_dir("build-dep-cycle");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(dir.join(format!("src/{name}.rs")), "pub fn f() {}\n").unwrap();
+        }
+        let mut makefile = RMakefile::default();
+        for name in ["a", "b"] {
+            makefile.libraries.push(crate::parser::RustLibrary {
+                name: name.to_string(),
+                sources: vec![format!("src/{name}.rs")],
+                crate_type: "rlib".to_string(),
+            });
+        }
+        for (target, dependency) in [("a", "b"), ("b", "a")] {
+            makefile.links.push(crate::parser::LinkCrates {
+                target: target.to_string(),
+                dependencies: vec![dependency.to_string()],
+            });
+        }
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        makefile
+            .build_dependencies
+            .push(crate::parser::BuildDependencies {
+                target: "demo".to_string(),
+                dependencies: vec!["a".to_string()],
+            });
+        let error = execute_all_in(&mut makefile, &dir, false, None).unwrap_err();
+        assert!(error.to_string().contains("cyclic build-dependency graph"));
         let _ = fs::remove_dir_all(&dir);
     }
 

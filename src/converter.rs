@@ -901,49 +901,57 @@ pub fn detect_workspace(dir: &Path) -> bool {
     false
 }
 
+/// Convert the Cargo workspace in `dir` into an RMakefile.
+///
+/// `target` selects the triple Cargo resolves for. `None` means the native
+/// host, which is what `cargo build` does without `--target`.
 pub fn convert_workspace_dir(dir: &Path, target: Option<&str>) -> Result<String> {
-    let target = target.unwrap_or("wasm32-unknown-unknown");
     let metadata = run_cargo_metadata(dir, target)?;
     let lockfile = read_lockfile(dir)?;
-    let (active, target_features) = run_cargo_tree(dir, target)
-        .map(|(active, features)| (Some(active), features))
-        .unwrap_or_default();
-    let graph = MetadataGraph::parse(&metadata, dir, active.as_ref(), target_features)?;
+    let tree = run_cargo_tree(dir, target);
+    let graph = MetadataGraph::parse(&metadata, dir, tree.as_ref())?;
     if let Some(lockfile) = &lockfile {
         graph.verify_lockfile(lockfile)?;
     }
     graph.render(dir, target)
 }
 
-/// Packages Cargo will actually build for `target`, which excludes optional
-/// dependencies that `cargo metadata` still reports in the resolve graph.
-fn run_cargo_tree(
-    dir: &Path,
-    target: &str,
-) -> Option<(
-    std::collections::HashSet<String>,
-    std::collections::HashMap<String, std::collections::HashSet<String>>,
-)> {
-    let output = std::process::Command::new("cargo")
-        .args([
-            "tree",
-            "-e",
-            "normal,build,features",
-            "--target",
-            target,
-            "--prefix",
-            "none",
-            "--format",
-            "{p}",
-        ])
-        .current_dir(dir)
-        .output()
-        .ok()?;
+/// Cargo's own package-scoped resolution: the packages it would build for
+/// `target` and the features it unifies for each of them.
+///
+/// `cargo metadata` resolves a whole workspace, so its per-node feature sets
+/// can enable features a single-package build never turns on. The tree is the
+/// authority for both the package set and the feature sets, which keeps the
+/// generated RMakefile consistent with what `cargo build` would do.
+#[derive(Debug, Default)]
+struct CargoTree {
+    active: std::collections::HashSet<String>,
+    features: std::collections::HashMap<String, Vec<String>>,
+}
+
+fn run_cargo_tree(dir: &Path, target: Option<&str>) -> Option<CargoTree> {
+    let mut command = std::process::Command::new("cargo");
+    // Deduplicated output keeps every `feature "x"` line (each pair prints at
+    // least once) while avoiding the exponential blow-up `--no-dedupe` causes
+    // on large workspaces.
+    command.args([
+        "tree",
+        "-e",
+        "normal,build,features",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+    ]);
+    if let Some(target) = target {
+        command.args(["--target", target]);
+    }
+    let output = command.current_dir(dir).output().ok()?;
     if !output.status.success() {
         return None;
     }
-    let mut active = std::collections::HashSet::new();
-    let mut features: std::collections::HashMap<String, std::collections::HashSet<String>> =
+    let mut tree = CargoTree::default();
+    let mut features: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
         std::collections::HashMap::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Some(index) = line.find(" feature \"") {
@@ -952,7 +960,7 @@ fn run_cargo_tree(
                 .split('"')
                 .next()
                 .unwrap_or_default();
-            if !name.is_empty() {
+            if !name.is_empty() && !feature.is_empty() {
                 features
                     .entry(name.to_string())
                     .or_default()
@@ -964,18 +972,26 @@ fn run_cargo_tree(
         let (Some(name), Some(version)) = (parts.next(), parts.next()) else {
             continue;
         };
-        active.insert(format!("{name} {}", version.trim_start_matches('v')));
+        tree.active
+            .insert(format!("{name} {}", version.trim_start_matches('v')));
     }
-    Some((active, features))
+    tree.features = features
+        .into_iter()
+        .map(|(name, features)| (name, features.into_iter().collect()))
+        .collect();
+    Some(tree)
 }
 
-fn run_cargo_metadata(dir: &Path, target: &str) -> Result<String> {
-    let output = std::process::Command::new("cargo")
+fn run_cargo_metadata(dir: &Path, target: Option<&str>) -> Result<String> {
+    let mut command = std::process::Command::new("cargo");
+    command
         .arg("metadata")
         .arg("--format-version")
-        .arg("1")
-        .arg("--filter-platform")
-        .arg(target)
+        .arg("1");
+    if let Some(target) = target {
+        command.arg("--filter-platform").arg(target);
+    }
+    let output = command
         .current_dir(dir)
         .output()
         .with_context(|| "failed to run `cargo metadata`")?;
@@ -1026,6 +1042,7 @@ struct MetaPackage {
     license_file: Option<String>,
     rust_version: Option<String>,
     features: Vec<(String, Vec<String>)>,
+    requests: Vec<MetaRequest>,
 }
 
 #[derive(Debug, Clone)]
@@ -1033,6 +1050,17 @@ struct MetaDep {
     name: String,
     pkg: String,
     kinds: Vec<Option<String>>,
+}
+
+/// One entry of `packages[].dependencies`: the features a package *requests*
+/// from a dependency. Cargo unions these across the whole resolve graph.
+#[derive(Debug, Clone)]
+struct MetaRequest {
+    name: String,
+    req: String,
+    features: Vec<String>,
+    uses_default_features: bool,
+    kind: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1050,7 +1078,10 @@ struct MetadataGraph {
     crate_names: std::collections::HashMap<String, String>,
     host_set: std::collections::HashSet<String>,
     build_scripts: std::collections::HashMap<String, String>,
-    target_features: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    /// Graph-wide unified feature set per package id.
+    unified_features: std::collections::HashMap<String, Vec<String>>,
+    /// `[build-dependencies]` of each package id, as package ids.
+    build_deps: std::collections::HashMap<String, Vec<String>>,
 }
 
 fn effective_features(
@@ -1086,12 +1117,234 @@ fn effective_features(
         .collect()
 }
 
+/// Feature sets for each package in `closure`, as `cargo tree` resolved them.
+///
+/// The tree lists the features each transitive edge activates, so the union
+/// over every occurrence is exactly the set Cargo compiles with. Three gaps are
+/// filled from the manifests:
+///
+/// * the root package has no incoming edge, so it keeps its default features
+///   (what `cargo build` enables without `--features`);
+/// * `cargo tree` does not render the root's own edges, so the root's requests
+///   on its direct dependencies are applied explicitly;
+/// * `dep/feature` entries (`std = ["serde_core/std"]`) activate features on
+///   other crates, which is resolved to a fixed point below.
+fn tree_features(
+    closure: &std::collections::HashSet<String>,
+    package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
+    tree: &CargoTree,
+    root: &str,
+) -> std::collections::HashMap<String, Vec<String>> {
+    let mut unified: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    for id in closure {
+        let Some(package) = package_by_id.get(id.as_str()) else {
+            continue;
+        };
+        let mut features: std::collections::BTreeSet<String> = tree
+            .features
+            .get(&package.name)
+            .map(|features| features.iter().cloned().collect())
+            .unwrap_or_default();
+        if id == root {
+            features.insert("default".to_string());
+        }
+        unified.insert(id.clone(), features);
+    }
+    // A direct dependency declared with default features enabled gets its
+    // `default` feature; the tree never renders the root's own edges.
+    if let Some(root_package) = package_by_id.get(root) {
+        let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for id in closure {
+            if let Some(package) = package_by_id.get(id.as_str()) {
+                by_name.entry(package.name.as_str()).or_insert(id.as_str());
+            }
+        }
+        for request in &root_package.requests {
+            if request.kind.as_deref() == Some("dev") {
+                continue;
+            }
+            let Some(id) = resolve_dependency(&by_name, &request.name) else {
+                continue;
+            };
+            if let Some(entry) = unified.get_mut(id) {
+                entry.extend(request.features.iter().cloned());
+                if request.uses_default_features {
+                    entry.insert("default".to_string());
+                }
+            }
+        }
+    }
+    resolve_feature_graph(&mut unified, package_by_id, closure);
+    unified
+        .into_iter()
+        .map(|(id, features)| (id, features.into_iter().collect()))
+        .collect()
+}
+
+/// Run feature resolution to a fixed point over the closure.
+///
+/// Two rules interact: a feature implies other features of the same crate
+/// (`derive = ["serde_derive"]`), and it can enable features of a dependency
+/// (`std = ["serde_core/std"]`). Applying both until nothing changes yields
+/// the same cfg set Cargo passes to rustc.
+fn resolve_feature_graph(
+    unified: &mut std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+    package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
+    closure: &std::collections::HashSet<String>,
+) {
+    let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for id in closure {
+        if let Some(package) = package_by_id.get(id.as_str()) {
+            by_name.entry(package.name.as_str()).or_insert(id.as_str());
+        }
+    }
+    loop {
+        let mut changed = false;
+        let snapshot: Vec<(String, std::collections::BTreeSet<String>)> = unified
+            .iter()
+            .map(|(id, features)| (id.clone(), features.clone()))
+            .collect();
+        for (id, features) in &snapshot {
+            let Some(package) = package_by_id.get(id.as_str()) else {
+                continue;
+            };
+            for feature in features {
+                let Some((_, values)) = package.features.iter().find(|(name, _)| name == feature)
+                else {
+                    continue;
+                };
+                for value in values {
+                    let Some((dependency, feature)) = value.split_once('/') else {
+                        continue;
+                    };
+                    let dependency = dependency.trim_end_matches('?');
+                    let Some(dependency_id) = resolve_dependency(&by_name, dependency) else {
+                        continue;
+                    };
+                    if let Some(entry) = unified.get_mut(dependency_id) {
+                        if entry.insert(feature.to_string()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (id, features) in unified.iter_mut() {
+            let Some(package) = package_by_id.get(id.as_str()) else {
+                continue;
+            };
+            let before = features.len();
+            expand_implied_features(package, features);
+            if features.len() != before {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Map a dependency name to the package id it resolves to in `by_name`.
+fn resolve_dependency<'a>(
+    by_name: &std::collections::HashMap<&'a str, &'a str>,
+    dependency: &str,
+) -> Option<&'a str> {
+    let underscored = dependency.replace('-', "_");
+    let hyphenated = dependency.replace('_', "-");
+    by_name
+        .get(dependency)
+        .or_else(|| by_name.get(underscored.as_str()))
+        .or_else(|| by_name.get(hyphenated.as_str()))
+        .copied()
+}
+
+/// Union the feature sets of every package across the whole resolve graph.
+///
+/// Cargo unifies features: if *any* dependent enables `serde/derive`, the one
+/// `serde` rlib that gets compiled has `derive` enabled. `cargo metadata`
+/// already reports that union per node, and the features each dependent
+/// *requests* are unioned in as well so a stale or filtered resolve graph
+/// cannot drop a feature. Implied features (`derive = ["serde_derive"]`) are
+/// expanded transitively; `dep:` and `dep/feature` entries only activate
+/// dependencies, so they are left to `effective_features`.
+fn unify_features(
+    closure: &std::collections::HashSet<String>,
+    package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
+    node_by_id: &std::collections::HashMap<&str, &MetaNode>,
+) -> std::collections::HashMap<String, Vec<String>> {
+    let mut unified: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    for id in closure {
+        let mut features: std::collections::BTreeSet<String> = node_by_id
+            .get(id.as_str())
+            .map(|node| node.features.iter().cloned().collect())
+            .unwrap_or_default();
+        let Some(package) = package_by_id.get(id.as_str()) else {
+            unified.insert(id.clone(), features);
+            continue;
+        };
+        for dependent in closure {
+            let Some(dependent_package) = package_by_id.get(dependent.as_str()) else {
+                continue;
+            };
+            for request in &dependent_package.requests {
+                if request.kind.as_deref() == Some("dev") || request.name != package.name {
+                    continue;
+                }
+                let matches_version = crate::semver::VersionReq::parse(&request.req)
+                    .ok()
+                    .zip(crate::semver::Version::parse(&package.version).ok())
+                    .map(|(req, version)| req.matches(&version))
+                    .unwrap_or(true);
+                if !matches_version {
+                    continue;
+                }
+                features.extend(request.features.iter().cloned());
+            }
+        }
+        unified.insert(id.clone(), features);
+    }
+    resolve_feature_graph(&mut unified, package_by_id, closure);
+    unified
+        .into_iter()
+        .map(|(id, features)| (id, features.into_iter().collect()))
+        .collect()
+}
+
+/// Add the features implied by an enabled feature (`a = ["b"]` enables `b`).
+fn expand_implied_features(
+    package: &MetaPackage,
+    features: &mut std::collections::BTreeSet<String>,
+) {
+    loop {
+        let mut added = false;
+        for feature in features.clone() {
+            let Some((_, values)) = package.features.iter().find(|(name, _)| *name == feature)
+            else {
+                continue;
+            };
+            for value in values {
+                if value.starts_with("dep:") || value.contains('/') {
+                    continue;
+                }
+                if features.insert(value.clone()) {
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+}
+
 impl MetadataGraph {
     fn parse(
         metadata: &str,
         dir: &Path,
-        active: Option<&std::collections::HashSet<String>>,
-        target_features: std::collections::HashMap<String, std::collections::HashSet<String>>,
+        tree: Option<&CargoTree>,
     ) -> Result<Self> {
         let value = crate::json::parse(metadata).context("failed to parse cargo metadata JSON")?;
         let packages: Vec<MetaPackage> = value
@@ -1128,13 +1381,26 @@ impl MetadataGraph {
         let package_by_id: std::collections::HashMap<&str, &MetaPackage> =
             packages.iter().map(|package| (package.id.as_str(), package)).collect();
 
+        let script_ids: std::collections::HashSet<&str> = packages
+            .iter()
+            .filter(|package| {
+                package
+                    .targets
+                    .iter()
+                    .any(|target| target.kind.iter().any(|kind| kind == "custom-build"))
+            })
+            .map(|package| package.id.as_str())
+            .collect();
+
         let mut closure = std::collections::HashSet::new();
         let mut stack = vec![root.clone()];
         while let Some(id) = stack.pop() {
             if let Some(package) = package_by_id.get(id.as_str()) {
                 if id != root
-                    && active.is_some_and(|active| {
-                        !active.contains(&format!("{} {}", package.name, package.version))
+                    && tree.is_some_and(|tree| {
+                        !tree
+                            .active
+                            .contains(&format!("{} {}", package.name, package.version))
                     })
                 {
                     continue;
@@ -1144,8 +1410,12 @@ impl MetadataGraph {
                 continue;
             }
             if let Some(node) = node_by_id.get(id.as_str()) {
+                let has_build_script = script_ids.contains(id.as_str());
                 for dep in &node.deps {
-                    if dep.kinds.iter().any(|kind| kind.is_none()) {
+                    let wanted = dep.kinds.iter().any(|kind| {
+                        kind.is_none() || (has_build_script && kind.as_deref() == Some("build"))
+                    });
+                    if wanted {
                         stack.push(dep.pkg.clone());
                     }
                 }
@@ -1212,6 +1482,35 @@ impl MetadataGraph {
             }
         }
 
+        let mut build_deps: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for id in &closure {
+            let Some(node) = node_by_id.get(id.as_str()) else {
+                continue;
+            };
+            let mut deps: Vec<String> = node
+                .deps
+                .iter()
+                .filter(|dep| {
+                    script_ids.contains(id.as_str())
+                        && dep.kinds.iter().flatten().any(|kind| kind == "build")
+                        && closure.contains(&dep.pkg)
+                        && target_ids.contains_key(&dep.pkg)
+                })
+                .map(|dep| dep.pkg.clone())
+                .collect();
+            deps.sort();
+            deps.dedup();
+            if !deps.is_empty() {
+                build_deps.insert(id.clone(), deps);
+            }
+        }
+
+        let unified_features = match tree {
+            Some(tree) => tree_features(&closure, &package_by_id, tree, &root),
+            None => unify_features(&closure, &package_by_id, &node_by_id),
+        };
+
         Ok(MetadataGraph {
             packages: packages
                 .into_iter()
@@ -1223,22 +1522,9 @@ impl MetadataGraph {
             crate_names,
             host_set,
             build_scripts,
-            target_features,
+            unified_features,
+            build_deps,
         })
-    }
-
-    fn has_build_dependencies(&self, package_id: &str) -> bool {
-        self.nodes
-            .iter()
-            .find(|node| node.id == package_id)
-            .is_some_and(|node| {
-                node.deps.iter().any(|dep| {
-                    dep.kinds
-                        .iter()
-                        .flatten()
-                        .any(|kind| kind == "build")
-                })
-            })
     }
 
     fn verify_lockfile(&self, lockfile: &crate::lockfile::Lockfile) -> Result<()> {
@@ -1261,7 +1547,8 @@ impl MetadataGraph {
         Ok(())
     }
 
-    fn render(&self, dir: &Path, target: &str) -> Result<String> {
+    fn render(&self, dir: &Path, target: Option<&str>) -> Result<String> {
+        let is_wasm = target.is_some_and(|triple| triple.starts_with("wasm32"));
         let root_package = self
             .packages
             .iter()
@@ -1355,14 +1642,11 @@ impl MetadataGraph {
                     })
                     .map(|dep| dep.name.as_str())
                     .collect();
-                let base_features = if self.host_set.contains(&package.name) {
-                    node.features.clone()
-                } else {
-                    self.target_features
-                        .get(&package.name)
-                        .map(|features| features.iter().cloned().collect::<Vec<_>>())
-                        .unwrap_or_else(|| node.features.clone())
-                };
+                let base_features = self
+                    .unified_features
+                    .get(&package.id)
+                    .cloned()
+                    .unwrap_or_else(|| node.features.clone());
                 let features = effective_features(package, &base_features, &dep_names);
                 if !features.is_empty() {
                     output.push_str(&format!(
@@ -1400,44 +1684,40 @@ impl MetadataGraph {
                     ));
                 }
             }
-            output.push_str(&format!(
-                "target_compile_options({target_id} PRIVATE --cfg=web_sys_unstable_apis)\n"
-            ));
-            if target.starts_with("wasm32") && !self.host_set.contains(&package.id) {
+            if is_wasm {
                 output.push_str(&format!(
-                    "target_compile_options({target_id} PRIVATE -C target-cpu=mvp)\n"
+                    "target_compile_options({target_id} PRIVATE --cfg=web_sys_unstable_apis)\n"
                 ));
+                if !self.host_set.contains(&package.id) {
+                    output.push_str(&format!(
+                        "target_compile_options({target_id} PRIVATE -C target-cpu=mvp)\n"
+                    ));
+                }
             }
 
             if let Some(script) = self.build_scripts.get(&package.id) {
                 let relative_script = relative_path(dir, Path::new(script));
-                if self.has_build_dependencies(&package.id) {
-                    // RMake does not yet model Cargo build-dependency edges.
-                    // Materialize this script's already-generated OUT_DIR
-                    // into the project's build tree so the RMakefile never
-                    // points at Cargo's target/ directory.
-                    if let Some(build_output) = find_cargo_build_output(
-                        dir,
-                        target,
-                        self.host_set.contains(&package.id),
-                        &package.name,
-                    ) {
-                        output.push_str(&render_build_output(&target_id, &build_output, dir)?);
-                    } else {
+                output.push_str(&format!(
+                    "target_build_script({target_id} SOURCES {relative_script})\n"
+                ));
+                if let Some(deps) = self.build_deps.get(&package.id) {
+                    let dep_targets: Vec<&str> = deps
+                        .iter()
+                        .filter_map(|id| self.target_ids.get(id))
+                        .map(String::as_str)
+                        .collect();
+                    if !dep_targets.is_empty() {
                         output.push_str(&format!(
-                            "target_build_script({target_id} SOURCES {relative_script})\n"
+                            "target_build_dependencies({target_id} PRIVATE {})\n",
+                            dep_targets.join(" ")
                         ));
                     }
-                } else {
-                    output.push_str(&format!(
-                        "target_build_script({target_id} SOURCES {relative_script})\n"
-                    ));
                 }
             }
             output.push('\n');
         }
 
-        if root_package.has_cdylib() && target.starts_with("wasm32") {
+        if root_package.has_cdylib() && is_wasm {
             output.push_str(&format!("wasm_bindgen({root_crate} OUT_DIR wasm)\n"));
         }
 
@@ -1516,6 +1796,34 @@ fn parse_package(value: &crate::json::Value) -> Option<MetaPackage> {
                                 })
                                 .unwrap_or_default(),
                         )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        requests: value
+            .get("dependencies")
+            .and_then(crate::json::Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        Some(MetaRequest {
+                            name: entry.get("name")?.as_str()?.to_string(),
+                            req: entry
+                                .get("req")
+                                .and_then(crate::json::Value::as_str)
+                                .unwrap_or("*")
+                                .to_string(),
+                            features: string_array(entry.get("features")),
+                            uses_default_features: entry
+                                .get("uses_default_features")
+                                .and_then(crate::json::Value::as_bool)
+                                .unwrap_or(true),
+                            kind: entry
+                                .get("kind")
+                                .and_then(crate::json::Value::as_str)
+                                .map(str::to_string),
+                        })
                     })
                     .collect()
             })
@@ -1680,182 +1988,6 @@ fn relative_path(from: &Path, to: &Path) -> String {
     result.display().to_string()
 }
 
-struct CargoBuildOutput {
-    out_dir: String,
-    directives: Vec<String>,
-}
-
-fn find_cargo_build_output(
-    root: &Path,
-    target: &str,
-    host: bool,
-    package_name: &str,
-) -> Option<CargoBuildOutput> {
-    let cargo_root = cargo_target_root(root);
-    let base = if host {
-        cargo_root.join("target").join("release").join("build")
-    } else {
-        cargo_root
-            .join("target")
-            .join(target)
-            .join("release")
-            .join("build")
-    };
-    let mut candidates = Vec::new();
-    let package_dir = base.join(package_name);
-    if package_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&package_dir) {
-            for entry in entries.flatten() {
-                let run = entry.path().join("run");
-                let stdout = run.join("stdout");
-                if stdout.is_file() {
-                    candidates.push((run, stdout));
-                }
-            }
-        }
-    }
-    if let Ok(entries) = fs::read_dir(&base) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&format!("{package_name}-")) {
-                let run = entry.path().join("run");
-                let stdout = run.join("stdout");
-                if stdout.is_file() {
-                    candidates.push((run, stdout));
-                }
-            }
-        }
-    }
-    let (run, stdout) = candidates
-        .into_iter()
-        .max_by_key(|(_, stdout)| {
-            fs::metadata(stdout)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-        })?;
-    let out_dir = fs::read_to_string(run.join("root-output"))
-        .map(|value| value.trim().to_string())
-        .unwrap_or_default();
-    let directives = fs::read_to_string(stdout)
-        .ok()?
-        .lines()
-        .filter_map(|line| {
-            let line = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:"))?;
-            let (key, value) = line.split_once('=')?;
-            Some(format!("{key}={value}"))
-        })
-        .collect();
-    Some(CargoBuildOutput { out_dir, directives })
-}
-
-fn cargo_target_root(start: &Path) -> std::path::PathBuf {
-    let mut current = Some(start);
-    while let Some(candidate) = current {
-        if candidate.join("target").is_dir() {
-            return candidate.to_path_buf();
-        }
-        current = candidate.parent();
-    }
-    start.to_path_buf()
-}
-
-fn render_build_output(
-    target: &str,
-    output: &CargoBuildOutput,
-    project_dir: &Path,
-) -> Result<String> {
-    let relative_out = std::path::PathBuf::from("build")
-        .join("out_dirs")
-        .join(sanitize_target_name(target));
-    let local_out = project_dir.join(&relative_out);
-    if !output.out_dir.is_empty() {
-        copy_dir_contents(Path::new(&output.out_dir), &local_out)?;
-    } else {
-        fs::create_dir_all(&local_out)?;
-    }
-    let local_out = relative_out.display().to_string().replace('\\', "/");
-    let mut rendered = format!("target_build_output({target}");
-    rendered.push_str(&format!(" OUT_DIR {}", quote_token(&local_out)));
-    for directive in &output.directives {
-        let Some((key, value)) = directive.split_once('=') else {
-            continue;
-        };
-        let value = if output.out_dir.is_empty() {
-            value.to_string()
-        } else {
-            value.replace(&output.out_dir, &local_out)
-        };
-        let value = value.as_str();
-        match key {
-            "rustc-env" => {
-                if let Some((name, value)) = value.split_once('=') {
-                    rendered.push_str(&format!(
-                        " ENV {} {}",
-                        quote_token(name),
-                        quote_token(value)
-                    ));
-                }
-            }
-            "rustc-cfg" if !value.is_empty() => {
-                rendered.push_str(&format!(" CFG {}", quote_token(value)));
-            }
-            "rustc-link-arg" if !value.is_empty() => {
-                rendered.push_str(&format!(" LINK_ARG {}", quote_token(value)));
-            }
-            "rustc-link-lib" if !value.is_empty() => {
-                rendered.push_str(&format!(" LINK_LIB {}", quote_token(value)));
-            }
-            "rustc-link-search" if !value.is_empty() => {
-                rendered.push_str(&format!(" LINK_SEARCH {}", quote_token(value)));
-            }
-            _ => {}
-        }
-    }
-    rendered.push_str(")\n");
-    Ok(rendered)
-}
-
-fn sanitize_target_name(name: &str) -> String {
-    name.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()> {
-    if destination.exists() {
-        fs::remove_dir_all(destination)?;
-    }
-    fs::create_dir_all(destination)?;
-    if !source.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let target = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_contents(&entry.path(), &target)?;
-        } else if entry.file_type()?.is_file() {
-            fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
-fn quote_token(value: &str) -> String {
-    if value.contains(char::is_whitespace) || value.contains('"') {
-        format!("\"{}\"", value.replace('"', "\\\""))
-    } else {
-        value.to_string()
-    }
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1869,29 +2001,127 @@ mod tests {
         dir
     }
 
+    fn meta_package(name: &str, features: &[(&str, &[&str])]) -> MetaPackage {
+        MetaPackage {
+            id: format!("path+file:///tmp/{name}#{name}@0.1.0"),
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            source: None,
+            manifest_path: format!("/tmp/{name}/Cargo.toml"),
+            authors: vec![],
+            description: None,
+            homepage: None,
+            repository: None,
+            license: None,
+            license_file: None,
+            rust_version: None,
+            edition: "2021".to_string(),
+            features: features
+                .iter()
+                .map(|(name, values)| {
+                    (
+                        name.to_string(),
+                        values.iter().map(|value| value.to_string()).collect(),
+                    )
+                })
+                .collect(),
+            requests: vec![],
+            targets: vec![MetaTarget {
+                kind: vec!["lib".to_string()],
+                crate_types: vec!["lib".to_string()],
+                src_path: format!("/tmp/{name}/src/lib.rs"),
+            }],
+        }
+    }
+
     #[test]
-    fn materializes_cargo_build_output_into_local_build_tree() {
-        let dir = temp_project("materialize");
-        let cargo_out = dir.join("target").join("wasm32-unknown-unknown").join("out");
-        fs::create_dir_all(&cargo_out).unwrap();
-        fs::write(cargo_out.join("generated.rs"), "pub const VALUE: u8 = 7;\n").unwrap();
-        let rendered = render_build_output(
-            "demo",
-            &CargoBuildOutput {
-                out_dir: cargo_out.display().to_string(),
-                directives: vec![format!(
-                    "rustc-env=GENERATED_PATH={}",
-                    cargo_out.join("generated.rs").display()
-                )],
-            },
-            &dir,
-        )
-        .unwrap();
-        assert!(rendered.contains("OUT_DIR build/out_dirs/demo"));
-        assert!(!rendered.contains("/target/"));
-        assert!(rendered.contains("build/out_dirs/demo/generated.rs"));
-        assert!(dir.join("build/out_dirs/demo/generated.rs").is_file());
-        let _ = fs::remove_dir_all(&dir);
+    fn resolves_dependency_feature_activations() {
+        // `serde` enables `serde_core/std` through its own `std` feature.
+        let serde = meta_package(
+            "serde",
+            &[("std", &["serde_core/std"]), ("alloc", &["serde_core/alloc"])],
+        );
+        let serde_core = meta_package("serde_core", &[("std", &[]), ("alloc", &[])]);
+        let closure: std::collections::HashSet<String> =
+            [serde.id.clone(), serde_core.id.clone()].into_iter().collect();
+        let package_by_id: std::collections::HashMap<&str, &MetaPackage> =
+            [(&*serde.id, &serde), (&*serde_core.id, &serde_core)]
+                .into_iter()
+                .collect();
+        let mut unified = std::collections::HashMap::new();
+        unified.insert(
+            serde.id.clone(),
+            ["std".to_string()].into_iter().collect(),
+        );
+        unified.insert(serde_core.id.clone(), Default::default());
+        resolve_feature_graph(&mut unified, &package_by_id, &closure);
+        let core = unified.get(&serde_core.id).unwrap();
+        assert!(core.contains("std"));
+        assert!(!core.contains("alloc"));
+    }
+
+    #[test]
+    fn expands_implied_features_transitively() {
+        // `derive` implies `serde_derive`, which is itself a feature.
+        let serde = meta_package(
+            "serde",
+            &[
+                ("derive", &["serde_derive"]),
+                ("serde_derive", &["dep:serde_derive"]),
+            ],
+        );
+        let mut features = ["derive".to_string()].into_iter().collect();
+        expand_implied_features(&serde, &mut features);
+        assert!(features.contains("serde_derive"));
+        assert!(!features.contains("dep:serde_derive"));
+    }
+
+    #[test]
+    fn drops_features_whose_optional_dependency_is_absent() {
+        let serde = meta_package("serde", &[("serde_derive", &["dep:serde_derive"])]);
+        let dep_names: std::collections::HashSet<&str> = Default::default();
+        let features = effective_features(
+            &serde,
+            &["serde_derive".to_string(), "alloc".to_string()],
+            &dep_names,
+        );
+        assert_eq!(features, vec!["alloc".to_string()]);
+        let present: std::collections::HashSet<&str> = ["serde_derive"].into_iter().collect();
+        let features = effective_features(
+            &serde,
+            &["serde_derive".to_string()],
+            &present,
+        );
+        assert_eq!(features, vec!["serde_derive".to_string()]);
+    }
+
+    #[test]
+    fn tree_features_fills_in_the_roots_direct_requests() {
+        // `cargo tree` never renders the root's own edges, so the requests the
+        // root declares on a direct dependency have to be applied here.
+        let mut root = meta_package("app", &[("default", &[])]);
+        root.requests.push(MetaRequest {
+            name: "dep".to_string(),
+            req: "^0.1".to_string(),
+            features: vec!["extra".to_string()],
+            uses_default_features: false,
+            kind: None,
+        });
+        let dep = meta_package("dep", &[("extra", &["helper"]), ("helper", &[])]);
+        let closure: std::collections::HashSet<String> =
+            [root.id.clone(), dep.id.clone()].into_iter().collect();
+        let package_by_id: std::collections::HashMap<&str, &MetaPackage> =
+            [(&*root.id, &root), (&*dep.id, &dep)]
+                .into_iter()
+                .collect();
+        let tree = CargoTree::default();
+        let unified = tree_features(&closure, &package_by_id, &tree, &root.id);
+        let features = unified.get(&dep.id).unwrap();
+        assert!(features.contains(&"extra".to_string()));
+        assert!(features.contains(&"helper".to_string()));
+        assert!(!features.contains(&"default".to_string()));
+        let root_features = unified.get(&root.id).unwrap();
+        assert!(root_features.contains(&"default".to_string()));
     }
 
     #[test]

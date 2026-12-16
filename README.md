@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 1.1.0" src="https://img.shields.io/badge/version-1.1.0-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 1.2.0" src="https://img.shields.io/badge/version-1.2.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -496,7 +496,17 @@ rmake from-cargo --print                 # write to stdout, do not touch disk
 rmake from-cargo --output RMakefile.gen  # choose a different output path
 rmake from-cargo --force                 # overwrite an existing file
 rmake from-cargo --convert-build-rs      # convert build.rs into declarative directives
+rmake from-cargo --workspace             # include every reachable workspace member
+rmake from-cargo --target <TRIPLE>       # cross-compile (default: host triple)
 ```
+
+The default target is the host triple, so a native workspace converts into a
+native build plan. Feature selection matches Cargo: `cargo tree` supplies the
+package-scoped resolution, features are unified across every dependent, and
+`dep/feature` activations (`std = ["serde_core/std"]`) are resolved to a fixed
+point. `[build-dependencies]` are compiled for the host (with their own build
+scripts, `OUT_DIR`, and cfgs) and linked into the matching build scripts with
+`--extern`.
 
 What gets migrated:
 

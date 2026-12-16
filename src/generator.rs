@@ -53,7 +53,7 @@ const RELEASE_FLAGS: &str = "-C opt-level=3 -C debuginfo=0 -C embed-bitcode=no";
 
 /// Host build dependencies (proc macros and build scripts) do not need the
 /// target optimization profile; Cargo's `build-override` keeps them at O0.
-const HOST_FLAGS: &str = "-C opt-level=0 -C debuginfo=0 -C embed-bitcode=no";
+pub(crate) const HOST_FLAGS: &str = "-C opt-level=0 -C debuginfo=0 -C embed-bitcode=no";
 
 /// LLVM codegen units used for a small dependency crate. Ninja already
 /// compiles crates in parallel, so one unit per small crate avoids
@@ -507,12 +507,22 @@ pub fn generate(
     // Cross-compilation host/target split. Proc-macros and everything they
     // transitively link to must be built for the host, while the final target
     // is built for the requested triple.
-    let host_set = if target.is_some() {
-        collect_host_deps(rmakefile, &link_deps)
+    //
+    // Build-dependency crates (`[build-dependencies]`) are host artifacts even
+    // for native builds: a `build.rs` always runs on the host.
+    let build_dep_set = collect_build_deps(rmakefile, &link_deps);
+    let host_set = if target.is_some() || !build_dep_set.is_empty() {
+        let mut set = if target.is_some() {
+            collect_host_deps(rmakefile, &link_deps)
+        } else {
+            HashSet::new()
+        };
+        set.extend(build_dep_set.iter().cloned());
+        set
     } else {
         HashSet::new()
     };
-    let target_set = if target.is_some() {
+    let target_set = if target.is_some() || !build_dep_set.is_empty() {
         collect_target_deps(rmakefile, &link_deps, &host_set)
     } else {
         HashSet::new()
@@ -746,15 +756,23 @@ pub fn generate(
                 lib_path_flag.push_str(" -L host");
             }
             let external = is_external_target(rmakefile, &library.name, &library.sources);
-            let artifact_flags = artifact_profile_flags(
-                base_profile_flags,
-                &schedule,
-                &library.name,
-                &library.sources,
-                external,
-                release,
-                target,
-            );
+            // Cargo compiles proc-macros with the build-override profile
+            // (unoptimised) and never with `-C panic=abort`: rustc rejects
+            // `--crate-type proc-macro` under abort because the compiler
+            // plugin host needs unwinding.
+            let artifact_flags = if library.crate_type == "proc-macro" {
+                format!("{HOST_FLAGS} -C codegen-units={}", host_codegen_units())
+            } else {
+                artifact_profile_flags(
+                    base_profile_flags,
+                    &schedule,
+                    &library.name,
+                    &library.sources,
+                    external,
+                    release,
+                    target,
+                )
+            };
             let compile_options = compile_options_for(&library.name, rmakefile);
             let features = feature_flags(rmakefile, &library.name);
             let mut flags: Vec<String> = vec![
@@ -780,6 +798,9 @@ pub fn generate(
             flags.extend(compile_options.iter().cloned());
             if let Some(flag) = cap_lints_flag(external, &compile_options) {
                 flags.push(flag.to_string());
+            }
+            if library.crate_type == "proc-macro" {
+                flags.push("--extern proc_macro".to_string());
             }
             let native_lib_flags = native_lib_flags_for(
                 &library.name,
@@ -846,11 +867,9 @@ pub fn generate(
         }
 
         if host_set.contains(&library.name) {
-            let output = if target.is_some() {
-                host_library_output(library)
-            } else {
-                library_output(library, None)
-            };
+            // Host artifacts always live under `host/`, even for native builds:
+            // `[build-dependencies]` are compiled there for the build script.
+            let output = host_library_output(library);
             let metadata_deps = dependency_outputs(
                 &rust_deps,
                 &host_metadata,
@@ -1160,11 +1179,21 @@ pub fn generate(
         }
     }
 
-    // Default target: first executable, otherwise the first cdylib (the
-    // primary deliverable for library-only projects), otherwise the first
-    // library/C lib/C++ lib.
+    // Default target: first executable, otherwise the project's own library
+    // (the crate the RMakefile is named after, which for a converted Cargo
+    // workspace is the root package), otherwise the first cdylib, otherwise
+    // the first library/C lib/C++ lib.
+    let project_library = rmakefile.project.as_ref().and_then(|project| {
+        let root = normalized_crate_name(&project.name);
+        rmakefile
+            .libraries
+            .iter()
+            .find(|library| normalized_crate_name(&library.name) == root)
+    });
     if let Some(first) = rmakefile.executables.first() {
         writeln!(out, "default {}", first.name)?;
+    } else if let Some(root) = project_library {
+        writeln!(out, "default {}", library_output_for(root, target, &host_outputs))?;
     } else if let Some(cdylib) = rmakefile
         .libraries
         .iter()
@@ -1553,6 +1582,31 @@ pub(crate) fn collect_host_deps(
     host_set
 }
 
+/// Transitive closure of every `target_build_dependencies` declaration.
+///
+/// These crates are compiled for the host so a build script can link them with
+/// `--extern`, and they never reach the final target artifact.
+pub(crate) fn collect_build_deps(
+    rmakefile: &RMakefile,
+    links: &HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let mut queue: VecDeque<String> = rmakefile
+        .build_dependencies
+        .iter()
+        .flat_map(|entry| entry.dependencies.iter().cloned())
+        .collect();
+    while let Some(name) = queue.pop_front() {
+        if !set.insert(name.clone()) {
+            continue;
+        }
+        if let Some(dependencies) = links.get(&name) {
+            queue.extend(dependencies.iter().cloned());
+        }
+    }
+    set
+}
+
 /// Extension used by rustc for a host proc-macro dynamic library.
 pub(crate) fn host_proc_macro_ext() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -1565,7 +1619,7 @@ pub(crate) fn host_proc_macro_ext() -> &'static str {
 }
 
 /// Output path for a Rust library compiled for the host.
-fn host_library_output(library: &crate::parser::RustLibrary) -> String {
+pub(crate) fn host_library_output(library: &crate::parser::RustLibrary) -> String {
     if library.crate_type == "proc-macro" {
         format!("host/lib{}.{}", library.name, host_proc_macro_ext())
     } else if library.crate_type == "cdylib" {
@@ -1594,6 +1648,16 @@ pub(crate) fn collect_target_deps(
             .filter(|library| library.crate_type == "cdylib")
             .map(|library| library.name.clone()),
     );
+    if let Some(project) = &rmakefile.project {
+        let root = normalized_crate_name(&project.name);
+        roots.extend(
+            rmakefile
+                .libraries
+                .iter()
+                .filter(|library| normalized_crate_name(&library.name) == root)
+                .map(|library| library.name.clone()),
+        );
+    }
     let mut reached = HashSet::new();
     let mut queue = VecDeque::from(roots);
     while let Some(name) = queue.pop_front() {
@@ -1728,7 +1792,15 @@ fn build_script_inputs(
     if !build_script.source.is_empty() {
         inputs.push(build_script.source.clone());
     }
-    inputs.extend(build_script.rerun_if_changed.iter().cloned());
+    // Cargo tolerates `rerun-if-changed` paths that no longer exist; Ninja
+    // rejects them as missing inputs, so only existing files are listed.
+    inputs.extend(
+        build_script
+            .rerun_if_changed
+            .iter()
+            .filter(|path| Path::new(path).exists())
+            .cloned(),
+    );
     inputs.extend(build_script.generated_files.iter().cloned());
     inputs.sort();
     inputs.dedup();
@@ -1824,7 +1896,7 @@ fn edition(rmakefile: &RMakefile) -> &str {
         .unwrap_or(DEFAULT_EDITION)
 }
 
-fn target_edition<'a>(rmakefile: &'a RMakefile, target: &str, default: &'a str) -> &'a str {
+pub(crate) fn target_edition<'a>(rmakefile: &'a RMakefile, target: &str, default: &'a str) -> &'a str {
     rmakefile
         .target_editions
         .iter()
@@ -2586,6 +2658,75 @@ mod tests {
         let app = build_block(&ninja, &app_line);
         assert!(app.contains("--target wasm32-unknown-unknown"));
         assert!(app.contains(&format!("--extern my_derive=host/libmy_derive.{ext}")));
+    }
+
+    #[test]
+    fn build_dependencies_are_compiled_for_the_host() {
+        let mut makefile = empty_makefile();
+        makefile.libraries = vec![
+            crate::parser::RustLibrary {
+                name: "helper".into(),
+                sources: vec!["src/helper.rs".into()],
+                crate_type: "rlib".into(),
+            },
+            crate::parser::RustLibrary {
+                name: "consumer".into(),
+                sources: vec!["src/consumer.rs".into()],
+                crate_type: "rlib".into(),
+            },
+        ];
+        makefile.links.push(crate::parser::LinkCrates {
+            target: "consumer".into(),
+            dependencies: vec!["helper".into()],
+        });
+        makefile.build_scripts.push(crate::parser::BuildScript {
+            target: "consumer".into(),
+            source: "build.rs".into(),
+        });
+        makefile
+            .build_dependencies
+            .push(crate::parser::BuildDependencies {
+                target: "consumer".into(),
+                dependencies: vec!["helper".into()],
+            });
+
+        let ninja = generate(&makefile, false, None, None).unwrap();
+
+        // The build dependency is a host artifact even for native builds, so
+        // the build script can link it with `--extern`.
+        let helper = build_block(&ninja, "build host/libhelper.rlib host/libhelper.rmeta: rustc_lib");
+        assert!(helper.contains("src/helper.rs"));
+        assert!(!helper.contains("--target"));
+
+        // The consumer itself is still a native target artifact.
+        // An rlib only needs its dependencies' metadata to type-check.
+        let consumer = build_block(&ninja, "build libconsumer.rlib libconsumer.rmeta: rustc_lib");
+        assert!(consumer.contains("--extern helper=host/libhelper.rmeta"));
+        assert!(consumer.contains("| host/libhelper.rlib"));
+    }
+
+    #[test]
+    fn default_target_prefers_the_project_library() {
+        let mut makefile = empty_makefile();
+        makefile.project = Some(crate::parser::Project {
+            name: "zebra".into(),
+            edition: "2021".into(),
+        });
+        makefile.executables.clear();
+        makefile.libraries = vec![
+            crate::parser::RustLibrary {
+                name: "aardvark".into(),
+                sources: vec!["src/aardvark.rs".into()],
+                crate_type: "rlib".into(),
+            },
+            crate::parser::RustLibrary {
+                name: "zebra".into(),
+                sources: vec!["src/zebra.rs".into()],
+                crate_type: "rlib".into(),
+            },
+        ];
+        let ninja = generate(&makefile, false, None, None).unwrap();
+        assert!(ninja.contains("\ndefault libzebra.rlib\n"));
     }
 
     #[cfg(target_os = "linux")]
