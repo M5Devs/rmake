@@ -11,6 +11,7 @@ mod graph;
 mod hash;
 mod json;
 mod lockfile;
+mod native;
 mod parser;
 mod preflight;
 mod profiler;

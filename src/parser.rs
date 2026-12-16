@@ -256,6 +256,122 @@ pub struct RMakefile {
     pub wasm_bindgens: Vec<WasmBindgen>,
 }
 
+/// Host platform predicates understood by `if(...)` blocks.
+#[derive(Clone, Copy)]
+struct ConditionalHost {
+    unix: bool,
+    windows: bool,
+    linux: bool,
+    macos: bool,
+}
+
+impl ConditionalHost {
+    fn current() -> Self {
+        ConditionalHost {
+            unix: cfg!(unix),
+            windows: cfg!(windows),
+            linux: cfg!(target_os = "linux"),
+            macos: cfg!(target_os = "macos"),
+        }
+    }
+
+    fn matches(&self, predicate: &str) -> Option<bool> {
+        match predicate.trim().to_ascii_uppercase().as_str() {
+            "UNIX" => Some(self.unix),
+            "WIN32" | "WINDOWS" => Some(self.windows),
+            "LINUX" => Some(self.linux),
+            "MACOS" | "APPLE" => Some(self.macos),
+            "TRUE" | "ON" | "YES" => Some(true),
+            "FALSE" | "OFF" | "NO" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+fn evaluate_condition(
+    expression: &str,
+    host: &ConditionalHost,
+    lineno: usize,
+) -> Result<bool> {
+    let trimmed = expression.trim();
+    if let Some(inner) = trimmed.strip_prefix("NOT ") {
+        return Ok(!evaluate_condition(inner, host, lineno)?);
+    }
+    host.matches(trimmed).ok_or_else(|| {
+        anyhow!(
+            "unknown if() condition '{}' at line {}",
+            trimmed,
+            lineno
+        )
+    })
+}
+
+/// Resolve `if(<predicate>)` / `else()` / `endif()` blocks for the host.
+///
+/// Filtered-out lines become empty lines so that line numbers in later
+/// diagnostics still match the original file. Predicates are `UNIX`, `WIN32`,
+/// `LINUX`, `MACOS`, `TRUE`, `FALSE`, or `NOT <predicate>`.
+fn filter_conditionals(content: &str) -> Result<String> {
+    struct Frame {
+        parent_active: bool,
+        taken: bool,
+        active: bool,
+    }
+
+    let host = ConditionalHost::current();
+    let mut output = String::with_capacity(content.len());
+    let mut stack: Vec<Frame> = Vec::new();
+
+    for (index, raw_line) in content.lines().enumerate() {
+        let lineno = index + 1;
+        let line = strip_comment(raw_line).trim();
+        let active = stack.last().is_none_or(|frame| frame.active);
+
+        if let Some(inner) = line
+            .strip_prefix("if(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            let condition = active && evaluate_condition(inner, &host, lineno)?;
+            stack.push(Frame {
+                parent_active: active,
+                taken: condition,
+                active: condition,
+            });
+            output.push('\n');
+            continue;
+        }
+        if line == "else()" {
+            let Some(frame) = stack.last_mut() else {
+                bail!("else() without if() at line {lineno}");
+            };
+            if frame.taken {
+                frame.active = false;
+            } else {
+                frame.active = frame.parent_active;
+                frame.taken = true;
+            }
+            output.push('\n');
+            continue;
+        }
+        if line == "endif()" {
+            if stack.pop().is_none() {
+                bail!("endif() without if() at line {lineno}");
+            }
+            output.push('\n');
+            continue;
+        }
+        if active {
+            output.push_str(raw_line);
+        }
+        output.push('\n');
+    }
+
+    if !stack.is_empty() {
+        bail!("unterminated if() block in RMakefile");
+    }
+    Ok(output)
+}
+
 /// Parse the full contents of an RMakefile into an [`RMakefile`].
 ///
 /// Supported directives:
@@ -278,11 +394,14 @@ pub struct RMakefile {
 /// - `add_subdirectory(<dir>)`
 /// - `target_build_script(<target> SOURCES <file>)`
 /// - `find_system_library(<NAME> NAMES <names...> [PKG_CONFIG <pkg>] [HEADERS <headers...>] [REQUIRED])`
+/// - `if(<predicate>)` / `else()` / `endif()`
 ///
 /// Note: cross-reference validation (e.g. ensuring `target_link_crates`
 /// targets exist) is NOT performed here. Call [`validate_references`]
 /// after all targets (including fetched crates) have been registered.
 pub fn parse(content: &str) -> Result<RMakefile> {
+    let filtered = filter_conditionals(content)?;
+    let content = filtered.as_str();
     let mut makefile = RMakefile::default();
     for (lineno, raw_line) in content.lines().enumerate() {
         let line = strip_comment(raw_line).trim();
@@ -2115,6 +2234,71 @@ target_compile_options(app PRIVATE -C opt-level=3)
     fn parse_compile_options_unknown_target_fails() {
         let makefile = parse("target_compile_options(missing PRIVATE -A dead_code)\n").unwrap();
         assert!(validate_references(&makefile, &[]).is_err());
+    }
+
+    #[test]
+    fn conditional_blocks_select_host_platform() {
+        let content = "\
+project(demo EDITION 2021)
+add_rust_executable(app SOURCES src/main.rs)
+if(UNIX)
+add_c_library(native SOURCES c_src/native.c)
+target_link_crates(app PRIVATE native)
+endif()
+";
+        let makefile = parse(content).unwrap();
+        let expected = usize::from(cfg!(unix));
+        assert_eq!(makefile.c_libraries.len(), expected);
+        assert_eq!(makefile.links.len(), expected);
+    }
+
+    #[test]
+    fn conditional_else_and_not_predicate() {
+        let content = "\
+if(WIN32)
+add_rust_executable(win SOURCES w.rs)
+else()
+add_rust_executable(posix SOURCES p.rs)
+endif()
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.executables.len(), 1);
+        let expected = if cfg!(windows) { "win" } else { "posix" };
+        assert_eq!(makefile.executables[0].name, expected);
+
+        let makefile = parse("if(NOT UNIX)\nadd_rust_executable(win SOURCES w.rs)\nendif()\n")
+            .unwrap();
+        assert_eq!(makefile.executables.len(), usize::from(!cfg!(unix)));
+    }
+
+    #[test]
+    fn conditional_blocks_nest() {
+        let content = "\
+if(TRUE)
+if(FALSE)
+add_rust_executable(dropped SOURCES dropped.rs)
+else()
+add_rust_executable(kept SOURCES kept.rs)
+endif()
+endif()
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.executables.len(), 1);
+        assert_eq!(makefile.executables[0].name, "kept");
+    }
+
+    #[test]
+    fn conditional_errors_are_reported() {
+        assert!(parse("if(UNIX)\nadd_rust_executable(a SOURCES a.rs)\n").is_err());
+        assert!(parse("endif()\n").is_err());
+        assert!(parse("else()\n").is_err());
+        assert!(parse("if(PLAN9)\nendif()\n").is_err());
+    }
+
+    #[test]
+    fn conditional_blocks_preserve_line_numbers() {
+        let error = parse("if(TRUE)\n\nbogus_directive()\nendif()\n").unwrap_err();
+        assert!(error.to_string().contains("line 3"), "{error}");
     }
 
     #[test]

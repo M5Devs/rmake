@@ -1,5 +1,6 @@
 use crate::error::Result;
 use crate::hash::sha256_hex;
+use crate::native;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -285,6 +286,10 @@ pub fn metadata_fingerprint(
 /// The hash covers the crate name, edition, profile, compile flags, and the
 /// path and contents of every source file, so any change to those inputs
 /// produces a new cache key.
+///
+/// Each source is fingerprinted with [`native::fast_hash`] over a read-only
+/// memory mapping, so the file is never copied into the heap. The per-file
+/// digests are then folded into the 256-bit cache key.
 pub fn compile_hash(
     crate_name: &str,
     edition: &str,
@@ -297,12 +302,19 @@ pub fn compile_hash(
     for source in sources {
         data.extend_from_slice(source.as_bytes());
         data.push(0);
-        if let Ok(content) = fs::read(source) {
-            data.extend_from_slice(&content);
+        if let Some((len, digest)) = source_digest(source) {
+            data.extend_from_slice(&len.to_le_bytes());
+            data.extend_from_slice(&digest.to_le_bytes());
         }
         data.push(0);
     }
     sha256_hex(&data)
+}
+
+/// Zero-copy fingerprint of a source file: `(length, XXH64 digest)`.
+fn source_digest(path: &str) -> Option<(u64, u64)> {
+    let mapped: native::MappedFile = native::mmap_file(path).ok()?;
+    Some((mapped.len() as u64, native::fast_hash(&mapped)))
 }
 
 /// Resolve a cache key using the two-phase strategy.
@@ -405,6 +417,21 @@ mod tests {
             compile_hash("lib", "2021", &sources, &["-W".to_string()], "debug")
         );
         assert_ne!(base, compile_hash("other", "2021", &sources, &[], "debug"));
+    }
+
+    #[test]
+    fn compile_hash_tracks_source_contents_via_mmap() {
+        let dir = test_cache_dir("content");
+        let source = dir.join("lib.rs");
+        fs::write(&source, "pub fn value() -> u32 { 1 }\n").unwrap();
+        let sources = vec![source.to_string_lossy().to_string()];
+        let first = compile_hash("demo", "2021", &sources, &[], "debug");
+        // Same length, different bytes: only the content digest can tell.
+        fs::write(&source, "pub fn value() -> u32 { 2 }\n").unwrap();
+        let second = compile_hash("demo", "2021", &sources, &[], "debug");
+        assert_ne!(first, second);
+        assert_eq!(second.len(), 64);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

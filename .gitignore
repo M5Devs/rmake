@@ -29,3 +29,4 @@ node_modules/
 
 # VS Code extension package artifacts
 *.vsix
+.ninja_deps

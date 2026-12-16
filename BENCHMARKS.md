@@ -257,6 +257,33 @@ generation. For large projects:
 `rustc` flags (e.g., `-A dead_code`, `-D warnings`, `--cfg feature`),
 giving fine-grained control without affecting other targets.
 
+## Ruffle Web Player: Real-World Benchmark (v1.1.0)
+
+Same Ruffle workspace, same 4-vCPU host class, measured with a clean Cargo
+`target/`, a clean RMake build state, and an empty RMake artifact cache. Cargo
+was invoked as `cargo build -p ruffle_web --release --target
+wasm32-unknown-unknown`; RMake as `rmake build --release --target
+wasm32-unknown-unknown`. RMake's wall time includes the `wasm-bindgen` step;
+Cargo's raw time does not (the step alone takes 3.04 s here).
+
+| Metric | Cargo 1.100.1 | RMake 1.1.0 | Delta |
+|--------|---------------|-------------|-------|
+| Cold build | 2:46.80 (166.80 s) | **2:46.33** (166.33 s) | **RMake 0.3% faster** |
+| Cold build + wasm-bindgen | 169.84 s | **166.33 s** | **RMake 2.1% faster** |
+| Incremental (`edit web/src/lib.rs`) | 5.42-5.64 s | **4.02-4.21 s** | **RMake ~24% faster** |
+| Incremental (`edit core/src/lib.rs`) | 44.65-45.05 s | **44.15-44.59 s** | **RMake ~1% faster** |
+| No-op build | 0.31 s | **0.12 s** | `ninja: no work to do` |
+| Raw module | 18,093,397 B | **17,730,718 B** | **2.0% smaller** |
+| wasm-bindgen module | 15,947,622 B | **15,575,497 B** | **2.3% smaller** |
+| Cold peak RSS | **1,757,880 KiB** | 2,435,800 KiB | RMake 39% higher |
+| Cold user CPU | 512.08 s | **488.40 s** | **RMake 4.6% less** |
+
+The native C fast-paths added in 1.1.0 are described in
+[`C_ACCELERATION_BENCHMARK.md`](C_ACCELERATION_BENCHMARK.md), together with the
+micro-benchmarks: mmap + XXH64 fingerprints run 11-23x faster than `fs::read` +
+SHA-256, and `getdents64` scans directories 8x faster than `read_dir` + `stat`.
+Process spawning is at parity on Linux, where `std` already uses `posix_spawn`.
+
 ## Ruffle Web Player: Real-World Benchmark (v1.0.0)
 
 Same Ruffle workspace and 4-vCPU host as v0.9.0, measured with a clean Cargo

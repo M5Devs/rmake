@@ -19,7 +19,7 @@ use crate::scaffold;
 
 const DEFAULT_MAKEFILE: &str = "RMakefile";
 const NINJA_FILE: &str = "build.ninja";
-const VERSION: &str = "1.0.1";
+const VERSION: &str = "1.1.0";
 
 const BUILD_FILE_CANDIDATES: [&str; 5] = [
     "RMakefile",
@@ -664,18 +664,26 @@ fn compile_options_for(target: &str, rmakefile: &parser::RMakefile) -> Vec<Strin
 
 /// Discover pre-built external crates from `lib*.rlib` files in the current
 /// directory. Returns a list of (crate_name, path) pairs.
+///
+/// The directory is scanned with `getdents64` on Linux, so regular files and
+/// subdirectories are classified from `d_type` without a `stat(2)` per entry.
 fn discover_extern_libs() -> Vec<(String, PathBuf)> {
     let mut libs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(".") {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_stem().and_then(|n| n.to_str()) {
-                    if let Some(crate_name) = name.strip_prefix("lib") {
-                        let crate_name = crate_name.replace('-', "_");
-                        libs.push((crate_name, path));
-                    }
-                }
+    for entry in crate::native::list_dir(".").unwrap_or_default() {
+        let path = PathBuf::from(&entry.name);
+        let is_file = match entry.kind {
+            crate::native::EntryKind::File => true,
+            crate::native::EntryKind::Directory => false,
+            // Symlinks and filesystems without `d_type` need a follow-up stat.
+            _ => path.is_file(),
+        };
+        if !is_file {
+            continue;
+        }
+        if let Some(name) = path.file_stem().and_then(|n| n.to_str()) {
+            if let Some(crate_name) = name.strip_prefix("lib") {
+                let crate_name = crate_name.replace('-', "_");
+                libs.push((crate_name, path));
             }
         }
     }
@@ -896,10 +904,15 @@ fn touch_build_outputs(
     keys: &[LibraryCacheKey],
     target: Option<&str>,
 ) {
+    // Each output gets a 1 µs step so dependents sort after their inputs while
+    // the timestamps stay within a millisecond of `now`; a coarser step would
+    // push hundreds of artifacts into the future and mask an edit saved right
+    // after a build. Filesystems with coarser timestamps simply record ties,
+    // which ninja treats as up to date.
     let mut stamp = SystemTime::now();
     let mut advance = || {
         let current = stamp;
-        stamp += Duration::from_millis(1);
+        stamp += Duration::from_micros(1);
         current
     };
     for index in library_restore_order(rmakefile, keys) {
@@ -922,6 +935,24 @@ fn touch_build_outputs(
     for library in &rmakefile.libraries {
         if library.crate_type == "cdylib" {
             touch_path(&library_artifact(library, target, false), advance());
+        }
+    }
+    // `wasm-bindgen` consumes the cdylib above, so refreshing the cdylib alone
+    // would leave its outputs older than their input and re-run the step on
+    // every build.
+    for bindgen in &rmakefile.wasm_bindgens {
+        let mut outputs: Vec<PathBuf> = fs::read_dir(&bindgen.out_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_file())
+                    .collect()
+            })
+            .unwrap_or_default();
+        outputs.sort();
+        for path in outputs {
+            touch_path(&path, advance());
         }
     }
     for executable in &rmakefile.executables {
@@ -1245,15 +1276,14 @@ fn run_test_binaries(rmakefile: &parser::RMakefile, filter: Option<&str>) -> Res
             bail!("test binary '{}' was not produced", binary.display());
         }
 
-        let mut command = Command::new(&binary);
+        let mut args: Vec<String> = Vec::new();
         if let Some(pattern) = filter {
-            command.arg(pattern);
+            args.push(pattern.to_string());
         }
-        let status = command
-            .status()
+        let program = binary.to_string_lossy().into_owned();
+        let code = crate::native::spawn(&program, &args, &[])
             .map_err(|error| anyhow!("failed to run test '{}': {error}", test.name))?;
-        if !status.success() {
-            let code = status.code().unwrap_or(1);
+        if code != 0 {
             std::process::exit(code);
         }
     }

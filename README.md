@@ -9,7 +9,7 @@ instant pre-flight checks, native C/C++ interop, and a real Ninja DAG underneath
 
 <p>
   <a href="https://github.com/M5Devs/rmake/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/M5Devs/rmake/actions/workflows/ci.yml/badge.svg"/></a>
-  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 1.0.1" src="https://img.shields.io/badge/version-1.0.1-blue.svg"/></a>
+  <a href="https://github.com/M5Devs/rmake/releases"><img alt="Version 1.1.0" src="https://img.shields.io/badge/version-1.1.0-blue.svg"/></a>
   <a href="LICENSE"><img alt="License: LGPL-3.0" src="https://img.shields.io/badge/license-LGPL--3.0-blue.svg"/></a>
   <a href="https://doc.rust-lang.org/edition-guide/rust-2021/index.html"><img alt="Rust edition 2021" src="https://img.shields.io/badge/rust-edition%202021-orange.svg"/></a>
   <a href="bootstrap.sh"><img alt="Self-hosted" src="https://img.shields.io/badge/build-self--hosted-brightgreen.svg"/></a>
@@ -111,6 +111,38 @@ RMake compiles the C sources with `gcc`, archives them with `ar`, and passes the
 right `-L`, `-l`, and include flags to `rustc`. Both `gcc` and `g++` emit
 `-MMD` depfiles, so editing an included `.h`/`.hpp` rebuilds the dependent
 objects and re-archives the library.
+
+`target_compile_options` applies to C and C++ libraries too, so a C library can
+be built with `-O3 -fPIC` without leaving the build file:
+
+```rmake
+add_c_library(rmake_c SOURCES c_src/fast_io.c)
+target_compile_options(rmake_c PRIVATE -O3 -fPIC)
+```
+
+### Native C fast-paths
+
+The hot loops inside RMake — hashing source files, launching `rustc` and
+`ninja`, and scanning directories — live in three small C files under `c_src/`
+and are linked into the Rust binary through a thin `extern "C"` layer
+(`src/native.rs`):
+
+| Kernel | C entry points | Used by |
+|---|---|---|
+| `fast_launcher.c` | `rmake_posix_spawn`, `rmake_posix_spawn_capture` | `rmake build` (ninja), preflight (`rustc --emit=metadata`) |
+| `fast_io.c` | `rmake_mmap_file`, `rmake_munmap_file`, `rmake_fast_hash` (XXH64) | cache fingerprints |
+| `fast_fs.c` | `rmake_list_dir` (`getdents64`) | extern-lib discovery |
+
+Cache lookups `mmap` each source file and hash it with a 64-bit XXH64 kernel at
+about 5 GiB/s; SHA-256 only runs when the fast digest hits, so it confirms the
+hit instead of scanning every byte on every build. On a 1 MiB source file that
+is roughly 22x faster than reading the file into a `Vec` and running SHA-256
+over it, and scanning 5,000 directory entries with `getdents64` is about 7.5x
+faster than `read_dir` plus one `stat` per entry.
+
+Windows has no POSIX C runtime in this tree, so `src/native.rs` falls back to
+`std::process`, `std::fs`, and `std::time` there. Every wrapper keeps the same
+signature on all platforms.
 
 ### Native `build.rs` execution
 
@@ -627,7 +659,7 @@ rmake init --template wasm my-app
 | `add_c_library(<name> SOURCES <files...>)` | Compile and archive C sources. |
 | `add_cpp_library(<name> SOURCES <files...>)` | Compile and archive C++ sources. |
 | `target_link_crates(<target> PRIVATE <deps...>)` | Link Rust libraries or fetched crates. |
-| `target_compile_options(<target> PRIVATE <flags...>)` | Add `rustc` flags for one target. |
+| `target_compile_options(<target> PRIVATE <flags...>)` | Add `rustc` flags for one target, or `gcc`/`g++` flags for a C/C++ library. |
 | `target_include_directories(<target> PRIVATE <dirs...>)` | Add C/C++ include directories. |
 | `target_link_system_libraries(<target> PRIVATE <libs...>)` | Link system libraries such as `m` or `pthread`. |
 | `set_target_linker(<target> <linker>)` | Select a linker for one target. |
@@ -637,6 +669,7 @@ rmake init --template wasm my-app
 | `fetch_local(<name> PATH <path>)` | Register a crate from a local directory. |
 | `target_build_script(<target> SOURCES <file>)` | Compile and run a Cargo-style `build.rs` for one target. |
 | `add_subdirectory(<dir>)` | Merge a child build file into the global DAG. |
+| `if(<predicate>)` / `else()` / `endif()` | Include directives only when a predicate holds. Predicates: `UNIX`, `WINDOWS`, `LINUX`, `MACOS`, `TRUE`, `FALSE`, and `NOT <predicate>`. |
 | `find_system_library(<NAME> NAMES <names...> [PKG_CONFIG <pkg>] [HEADERS <headers...>] [REQUIRED])` | Discover a system library with pkg-config or standard paths. |
 
 Comments start with `#`. Strings may use single or double quotes. `${VAR}` is
@@ -699,7 +732,10 @@ SHA-256 implementation. CI runs it on Linux, macOS, and Windows.
 ## Benchmarks
 
 See [`BENCHMARKS.md`](BENCHMARKS.md) for the methodology and numbers comparing
-Cargo and RMake on the included benchmark projects.
+Cargo and RMake on the included benchmark projects, and
+[`C_ACCELERATION_BENCHMARK.md`](C_ACCELERATION_BENCHMARK.md) for the native C
+fast-path measurements (spawn, hashing, directory traversal, and the Ruffle web
+build).
 
 ---
 

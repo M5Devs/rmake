@@ -660,16 +660,34 @@ fn run_metadata_check(
         command.arg(source);
     }
 
-    let output = command
-        .output()
+    let program = command.get_program().to_string_lossy().into_owned();
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let envs: Vec<(String, String)> = command
+        .get_envs()
+        .filter_map(|(key, value)| {
+            value.map(|value| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .collect();
+    let output = crate::native::spawn_capture(&program, &args, &envs)
         .map_err(|error| anyhow!("failed to execute rustc: {error}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.code != 0 {
+        let mut details = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.stdout.is_empty() {
+            details.push_str(&String::from_utf8_lossy(&output.stdout));
+        }
         bail!(
             "preflight check failed for '{}':\n{}",
             sources.join(", "),
-            stderr
+            details
         );
     }
     Ok(())

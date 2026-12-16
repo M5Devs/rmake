@@ -2,3 +2,11 @@ project(rmake EDITION 2021)
 
 # RMake builds itself with plain rustc — no Cargo, no external crates.
 add_rust_executable(rmake SOURCES src/main.rs)
+
+# Native C fast-path micro-kernels (posix_spawn, mmap + XXH64, getdents64).
+# Windows has no POSIX C runtime here; src/native.rs uses std fallbacks there.
+if(UNIX)
+  add_c_library(rmake_c SOURCES c_src/fast_launcher.c c_src/fast_io.c c_src/fast_fs.c)
+  target_compile_options(rmake_c PRIVATE -O3 -fPIC)
+  target_link_crates(rmake PRIVATE rmake_c)
+endif()

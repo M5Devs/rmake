@@ -620,6 +620,7 @@ pub fn generate(
             &system_libs,
             &system_library_map,
         ));
+        cflags.extend(compile_options_for(&c_lib.name, rmakefile));
         cflags.sort();
         cflags.dedup();
         let cflags_str = if cflags.is_empty() {
@@ -660,6 +661,7 @@ pub fn generate(
             &system_libs,
             &system_library_map,
         ));
+        cxxflags.extend(compile_options_for(&cpp_lib.name, rmakefile));
         cxxflags.sort();
         cxxflags.dedup();
         let cxxflags_str = if cxxflags.is_empty() {
@@ -2079,6 +2081,40 @@ mod tests {
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("build c_src/math_utils.o: cc c_src/math_utils.c"));
         assert!(ninja.contains("cflags = -Iinclude"));
+    }
+
+    #[test]
+    fn generate_c_library_uses_compile_options() {
+        let makefile = RMakefile {
+            project: Some(crate::parser::Project {
+                name: "demo".into(),
+                edition: "2021".into(),
+            }),
+            executables: vec![],
+            libraries: vec![],
+            tests: vec![],
+            c_libraries: vec![crate::parser::CLibrary {
+                name: "rmake_c".into(),
+                sources: vec!["c_src/fast_io.c".into()],
+            }],
+            cpp_libraries: vec![],
+            links: vec![],
+            compile_options: vec![crate::parser::CompileOptions {
+                target: "rmake_c".into(),
+                flags: vec!["-O3".into(), "-fPIC".into()],
+            }],
+            target_linkers: vec![],
+            fetches: vec![],
+            include_dirs: vec![],
+            system_libs: vec![],
+            system_libraries: vec![],
+            subdirectories: vec![],
+            build_scripts: vec![],
+            build_script_outputs: vec![],
+            ..RMakefile::default()
+        };
+        let ninja = generate(&makefile, false, None, None).unwrap();
+        assert!(ninja.contains("cflags = -O3 -fPIC"));
     }
 
     #[test]
