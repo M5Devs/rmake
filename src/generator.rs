@@ -358,13 +358,15 @@ fn host_linker() -> Option<String> {
 
 /// Whether the selected profile should compile with `panic=abort`.
 ///
-/// Cargo's release profile for Ruffle sets `panic = "abort"`; WASM builds also
-/// benefit because landing pads and unwind tables are dead weight.
-pub fn panic_abort(release: bool, target: Option<&str>) -> bool {
+/// Cargo's release profile defaults to `panic = "unwind"`, and proc-macro units
+/// can never unwind-abort mix, so `--release` alone must not force abort. WASM
+/// builds keep it because landing pads and unwind tables are dead weight there;
+/// native release can opt in with `RMAKE_PANIC_ABORT=1`.
+pub fn panic_abort(_release: bool, target: Option<&str>) -> bool {
     if let Ok(value) = std::env::var("RMAKE_PANIC_ABORT") {
         return value != "0" && !value.eq_ignore_ascii_case("false");
     }
-    release || target.is_some_and(|triple| triple.starts_with("wasm32"))
+    target.is_some_and(|triple| triple.starts_with("wasm32"))
 }
 
 /// Whether debuginfo should be stripped from every artifact in the graph.
@@ -1914,15 +1916,12 @@ fn target_crate_name<'a>(rmakefile: &'a RMakefile, target: &'a str) -> &'a str {
         .unwrap_or(target)
 }
 
-/// Internal rustc crate name. Version-disambiguated targets use a unique
-/// crate name so rustc can find their artifacts transitively by name.
+/// Rustc crate name for a target. Version-disambiguated targets keep the real
+/// crate name (`nix_0_32_0` compiles as `nix`) because crates such as `nix`
+/// declare `#![crate_name]`; uniqueness comes from `-C metadata` and the
+/// per-target output filename.
 pub(crate) fn internal_crate_name(rmakefile: &RMakefile, name: &str) -> String {
-    let configured = target_crate_name(rmakefile, name);
-    if configured == name {
-        configured.to_string()
-    } else {
-        name.replace('-', "_")
-    }
+    target_crate_name(rmakefile, name).replace('-', "_")
 }
 
 fn feature_flags(rmakefile: &RMakefile, target: &str) -> Vec<String> {

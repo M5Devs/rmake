@@ -591,7 +591,65 @@ fn target_envs(rmakefile: &RMakefile, target: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `CARGO_CFG_*` variables for a target triple.
+///
+/// Cargo derives these from `rustc --print cfg`; synthesising them from the
+/// triple's text loses `target_has_atomic`, which build scripts such as
+/// `cfg_aliases` use to decide whether `portable-atomic` is needed.
 fn target_cfg_env(triple: &str) -> Vec<(String, String)> {
+    static CACHE: std::sync::Mutex<Option<HashMap<String, Vec<(String, String)>>>> =
+        std::sync::Mutex::new(None);
+    if let Ok(mut cache) = CACHE.lock() {
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if let Some(cached) = cache.get(triple) {
+            return cached.clone();
+        }
+    }
+    let env = rustc_cfg_env(triple).unwrap_or_else(|| fallback_cfg_env(triple));
+    if let Ok(mut cache) = CACHE.lock() {
+        cache
+            .get_or_insert_with(HashMap::new)
+            .insert(triple.to_string(), env.clone());
+    }
+    env
+}
+
+/// Parse `rustc --print cfg --target <triple>` into Cargo's `CARGO_CFG_*` names.
+/// Repeated keys are comma-joined, bare cfgs map to an empty value.
+fn rustc_cfg_env(triple: &str) -> Option<Vec<(String, String)>> {
+    let output = Command::new("rustc")
+        .args(["--print", "cfg", "--target", triple])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut values: Vec<(String, Vec<String>)> = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = match line.split_once('=') {
+            Some((key, value)) => (key, Some(value.trim_matches('"').to_string())),
+            None => (line, None),
+        };
+        let name = format!("CARGO_CFG_{}", key.to_uppercase());
+        match values.iter_mut().find(|(name, _)| name == &format!("CARGO_CFG_{}", key.to_uppercase())) {
+            Some((_, existing)) => existing.extend(value),
+            None => values.push((name, value.into_iter().collect())),
+        }
+    }
+    Some(
+        values
+            .into_iter()
+            .map(|(name, values)| (name, values.join(",")))
+            .collect(),
+    )
+}
+
+/// Triple-string fallback used when `rustc --print cfg` cannot be run.
+fn fallback_cfg_env(triple: &str) -> Vec<(String, String)> {
     let parts: Vec<&str> = triple.split('-').collect();
     let arch = parts.first().copied().unwrap_or("");
     let vendor = parts.get(1).copied().unwrap_or("");
