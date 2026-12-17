@@ -906,9 +906,13 @@ pub fn detect_workspace(dir: &Path) -> bool {
 /// `target` selects the triple Cargo resolves for. `None` means the native
 /// host, which is what `cargo build` does without `--target`.
 pub fn convert_workspace_dir(dir: &Path, target: Option<&str>) -> Result<String> {
-    let metadata = run_cargo_metadata(dir, target)?;
+    // Resolve for the platform `cargo build` would use: the host triple when no
+    // `--target` is given. Unfiltered `cargo metadata` reports every platform's
+    // dependencies, which would drag `cfg(windows)` crates into a Linux build.
+    let platform = target.map(str::to_string).or_else(host_triple);
+    let metadata = run_cargo_metadata(dir, platform.as_deref())?;
     let lockfile = read_lockfile(dir)?;
-    let tree = run_cargo_tree(dir, target);
+    let tree = run_cargo_tree(dir, platform.as_deref());
     let graph = MetadataGraph::parse(&metadata, dir, tree.as_ref())?;
     if let Some(lockfile) = &lockfile {
         graph.verify_lockfile(lockfile)?;
@@ -981,6 +985,20 @@ fn run_cargo_tree(dir: &Path, target: Option<&str>) -> Option<CargoTree> {
         .collect();
     Some(tree)
 }
+
+/// Host triple reported by `rustc -vV`, used as the default resolve platform.
+fn host_triple() -> Option<String> {
+    let output = std::process::Command::new("rustc").arg("-vV").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty())
+}
+
 
 fn run_cargo_metadata(dir: &Path, target: Option<&str>) -> Result<String> {
     let mut command = std::process::Command::new("cargo");
@@ -1073,7 +1091,12 @@ struct MetaNode {
 struct MetadataGraph {
     packages: Vec<MetaPackage>,
     nodes: Vec<MetaNode>,
+    /// Primary root, used to name the generated `project(...)`.
     root: String,
+    /// Every package the dependency closure is seeded from: the root package,
+    /// or all workspace members when the root manifest declares only
+    /// `[workspace]`.
+    roots: Vec<String>,
     target_ids: std::collections::HashMap<String, String>,
     crate_names: std::collections::HashMap<String, String>,
     host_set: std::collections::HashSet<String>,
@@ -1082,6 +1105,57 @@ struct MetadataGraph {
     unified_features: std::collections::HashMap<String, Vec<String>>,
     /// `[build-dependencies]` of each package id, as package ids.
     build_deps: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// How a dependency entered the conversion closure.
+enum Admission {
+    /// Not part of this build; drop the edge.
+    Rejected,
+    /// Present as a package line in `cargo tree`.
+    Tree,
+    /// Only implied by a feature name of the parent; its own subtree is
+    /// unelided and therefore admitted wholesale.
+    Feature,
+}
+
+/// Decide whether a dependency belongs to the build.
+///
+/// Packages present in the deduplicated tree are admitted directly. A package
+/// that only appears as a feature name of its parent is admitted too, because
+/// `cargo tree` elides the subtree of a node it printed before that feature was
+/// active (`wgpu-hal` -> `portable-atomic` -> `portable-atomic-util`).
+fn admit(
+    tree: Option<&CargoTree>,
+    package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
+    parent: Option<&str>,
+    dep_id: &str,
+) -> Admission {
+    let Some(tree) = tree else {
+        return Admission::Tree;
+    };
+    let Some(dep) = package_by_id.get(dep_id) else {
+        return Admission::Tree;
+    };
+    if tree
+        .active
+        .contains(&format!("{} {}", dep.name, dep.version))
+    {
+        return Admission::Tree;
+    }
+    let hyphen = dep.name.as_str();
+    let underscore = dep.name.replace('-', "_");
+    let named_by_feature = parent.is_some_and(|parent| {
+        tree.features.get(parent).is_some_and(|features| {
+            features
+                .iter()
+                .any(|feature| feature == hyphen || *feature == underscore)
+        })
+    });
+    if named_by_feature {
+        Admission::Feature
+    } else {
+        Admission::Rejected
+    }
 }
 
 fn effective_features(
@@ -1133,7 +1207,7 @@ fn tree_features(
     closure: &std::collections::HashSet<String>,
     package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
     tree: &CargoTree,
-    root: &str,
+    roots: &std::collections::HashSet<&str>,
 ) -> std::collections::HashMap<String, Vec<String>> {
     let mut unified: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
         std::collections::HashMap::new();
@@ -1146,20 +1220,23 @@ fn tree_features(
             .get(&package.name)
             .map(|features| features.iter().cloned().collect())
             .unwrap_or_default();
-        if id == root {
+        if roots.contains(id.as_str()) {
             features.insert("default".to_string());
         }
         unified.insert(id.clone(), features);
     }
     // A direct dependency declared with default features enabled gets its
     // `default` feature; the tree never renders the root's own edges.
-    if let Some(root_package) = package_by_id.get(root) {
-        let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        for id in closure {
-            if let Some(package) = package_by_id.get(id.as_str()) {
-                by_name.entry(package.name.as_str()).or_insert(id.as_str());
-            }
+    let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for id in closure {
+        if let Some(package) = package_by_id.get(id.as_str()) {
+            by_name.entry(package.name.as_str()).or_insert(id.as_str());
         }
+    }
+    for root in roots {
+        let Some(root_package) = package_by_id.get(root) else {
+            continue;
+        };
         for request in &root_package.requests {
             if request.kind.as_deref() == Some("dev") {
                 continue;
@@ -1363,18 +1440,70 @@ impl MetadataGraph {
             .filter_map(parse_node)
             .collect();
         let root_manifest = fs::canonicalize(dir.join("Cargo.toml")).ok();
-        let root = packages
-            .iter()
-            .find(|package| {
+        let root_package = root_manifest.as_ref().and_then(|root_manifest| {
+            packages.iter().find(|package| {
                 fs::canonicalize(&package.manifest_path)
                     .ok()
                     .as_ref()
-                    == root_manifest.as_ref()
+                    == Some(root_manifest)
             })
-            .or_else(|| packages.iter().find(|package| package.source.is_none()))
-            .ok_or_else(|| anyhow!("could not locate the root package in cargo metadata"))?
-            .id
-            .clone();
+        });
+        let roots: Vec<String> = match root_package {
+            // The root manifest is itself a package: seed from it alone.
+            Some(package) => vec![package.id.clone()],
+            // A pure `[workspace]` manifest has no package of its own, so every
+            // member is a root. Picking one arbitrarily silently dropped the rest.
+            None => {
+                let declared: Vec<String> = value
+                    .get("workspace_members")
+                    .and_then(crate::json::Value::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|member| member.as_str().map(str::to_string))
+                    .collect();
+                let members: Vec<String> = declared
+                    .iter()
+                    .filter(|member| packages.iter().any(|package| &package.id == *member))
+                    .cloned()
+                    .collect();
+                if members.len() != declared.len() {
+                    bail!(
+                        "cannot resolve {} of {} workspace members from cargo metadata",
+                        declared.len() - members.len(),
+                        declared.len()
+                    );
+                }
+                if members.is_empty() {
+                    bail!(
+                        "cannot determine workspace members; found {} candidate root packages",
+                        packages.len()
+                    );
+                }
+                // `workspace_default_members` is what `cargo build` selects at
+                // the workspace root; it names the project and seeds first.
+                let defaults: Vec<String> = value
+                    .get("workspace_default_members")
+                    .and_then(crate::json::Value::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|member| member.as_str().map(str::to_string))
+                    .collect();
+                let mut ordered: Vec<String> = defaults
+                    .iter()
+                    .filter(|member| members.contains(member))
+                    .cloned()
+                    .collect();
+                let remaining: Vec<String> = members
+                    .into_iter()
+                    .filter(|member| !ordered.contains(member))
+                    .collect();
+                ordered.extend(remaining);
+                ordered
+            }
+        };
+        let root = roots[0].clone();
+        let root_set: std::collections::HashSet<&str> =
+            roots.iter().map(String::as_str).collect();
 
         let node_by_id: std::collections::HashMap<&str, &MetaNode> =
             nodes.iter().map(|node| (node.id.as_str(), node)).collect();
@@ -1393,32 +1522,42 @@ impl MetadataGraph {
             .collect();
 
         let mut closure = std::collections::HashSet::new();
-        let mut stack = vec![root.clone()];
+        let mut stack: Vec<String> = roots.clone();
+        // Membership is decided by the deduplicated `cargo tree`, which is the only
+        // package-scoped view Cargo offers (the workspace-wide `cargo metadata`
+        // resolve also carries members this build never touches). Deduplication
+        // elides the children of a repeated node, so a dependency activated by a
+        // later feature occurrence (`wgpu-hal` -> `portable-atomic`) has no package
+        // line; an optional dependency named by one of the parent's active
+        // features is admitted explicitly.
+        let mut unelided: std::collections::HashSet<String> = std::collections::HashSet::new();
         while let Some(id) = stack.pop() {
-            if let Some(package) = package_by_id.get(id.as_str()) {
-                if id != root
-                    && tree.is_some_and(|tree| {
-                        !tree
-                            .active
-                            .contains(&format!("{} {}", package.name, package.version))
-                    })
-                {
-                    continue;
-                }
-            }
             if !closure.insert(id.clone()) {
                 continue;
             }
-            if let Some(node) = node_by_id.get(id.as_str()) {
-                let has_build_script = script_ids.contains(id.as_str());
-                for dep in &node.deps {
-                    let wanted = dep.kinds.iter().any(|kind| {
-                        kind.is_none() || (has_build_script && kind.as_deref() == Some("build"))
-                    });
-                    if wanted {
-                        stack.push(dep.pkg.clone());
+            let Some(node) = node_by_id.get(id.as_str()) else {
+                continue;
+            };
+            let has_build_script = script_ids.contains(id.as_str());
+            let parent = package_by_id.get(id.as_str()).map(|package| package.name.as_str());
+            let expand_all = unelided.contains(&id);
+            for dep in &node.deps {
+                let wanted = dep.kinds.iter().any(|kind| {
+                    kind.is_none() || (has_build_script && kind.as_deref() == Some("build"))
+                });
+                if !wanted {
+                    continue;
+                }
+                if !root_set.contains(id.as_str()) && !expand_all {
+                    match admit(tree, &package_by_id, parent, &dep.pkg) {
+                        Admission::Rejected => continue,
+                        Admission::Feature => {
+                            unelided.insert(dep.pkg.clone());
+                        }
+                        Admission::Tree => {}
                     }
                 }
+                stack.push(dep.pkg.clone());
             }
         }
 
@@ -1507,7 +1646,7 @@ impl MetadataGraph {
         }
 
         let unified_features = match tree {
-            Some(tree) => tree_features(&closure, &package_by_id, tree, &root),
+            Some(tree) => tree_features(&closure, &package_by_id, tree, &root_set),
             None => unify_features(&closure, &package_by_id, &node_by_id),
         };
 
@@ -1518,6 +1657,7 @@ impl MetadataGraph {
                 .collect(),
             nodes,
             root,
+            roots,
             target_ids,
             crate_names,
             host_set,
@@ -1579,31 +1719,94 @@ impl MetadataGraph {
         });
 
         for package in &packages {
-            let Some(target_id) = self.target_ids.get(&package.id) else {
+            let Some(library_id) = self.target_ids.get(&package.id) else {
                 continue;
             };
-            let Some(meta_target) = package.library_target() else {
+            let is_member = self.roots.contains(&package.id);
+            if let Some(meta_target) = package.library_target() {
+                let source = relative_path(dir, Path::new(&meta_target.src_path));
+                self.render_crate(
+                    &mut output,
+                    dir,
+                    package,
+                    library_id,
+                    &source,
+                    Some(meta_target),
+                    None,
+                    &node_by_id,
+                    is_wasm,
+                );
+                output.push('\n');
+            }
+            if !is_member {
                 continue;
-            };
-            let crate_name = self
-                .crate_names
-                .get(&package.id)
-                .cloned()
-                .unwrap_or_else(|| package.name.replace('-', "_"));
-            let source = relative_path(dir, Path::new(&meta_target.src_path));
+            }
+            let has_library = package.library_target().is_some();
+            for bin in package.binary_targets() {
+                let stem = Path::new(&bin.src_path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("main");
+                let bin_id = match (has_library, stem) {
+                    (false, "main") => library_id.clone(),
+                    (true, "main") => format!("{library_id}_bin"),
+                    _ => format!("{library_id}_{stem}"),
+                };
+                let source = relative_path(dir, Path::new(&bin.src_path));
+                self.render_crate(
+                    &mut output,
+                    dir,
+                    package,
+                    &bin_id,
+                    &source,
+                    None,
+                    has_library.then_some(library_id.as_str()),
+                    &node_by_id,
+                    is_wasm,
+                );
+                output.push('\n');
+            }
+        }
+
+        if root_package.has_cdylib() && is_wasm {
+            output.push_str(&format!("wasm_bindgen({root_crate} OUT_DIR wasm)\n"));
+        }
+
+        Ok(output)
+    }
+
+    /// Emit one crate target: a library-family target (`library` is the
+    /// metadata target) or an executable for a workspace member's binary.
+    fn render_crate(
+        &self,
+        output: &mut String,
+        dir: &Path,
+        package: &MetaPackage,
+        target_id: &str,
+        source: &str,
+        library: Option<&MetaTarget>,
+        self_lib: Option<&str>,
+        node_by_id: &std::collections::HashMap<&str, &MetaNode>,
+        is_wasm: bool,
+    ) {
+        let crate_name = self
+            .crate_names
+            .get(&package.id)
+            .cloned()
+            .unwrap_or_else(|| package.name.replace('-', "_"));
+            match library {
+        Some(meta_target) => {
             let is_cdylib = meta_target
                 .crate_types
                 .iter()
                 .any(|crate_type| crate_type == "cdylib")
-                && (package.id == self.root
+                && (self.roots.contains(&package.id)
                     || !meta_target
                         .crate_types
                         .iter()
                         .any(|crate_type| crate_type == "rlib"));
             if is_cdylib {
-                output.push_str(&format!(
-                    "add_rust_cdylib({target_id} SOURCES {source})\n"
-                ));
+                output.push_str(&format!("add_rust_cdylib({target_id} SOURCES {source})\n"));
             } else if meta_target
                 .crate_types
                 .iter()
@@ -1613,116 +1816,113 @@ impl MetadataGraph {
                     "add_rust_proc_macro({target_id} SOURCES {source})\n"
                 ));
             } else {
-                output.push_str(&format!(
-                    "add_rust_library({target_id} SOURCES {source})\n"
-                ));
+                output.push_str(&format!("add_rust_library({target_id} SOURCES {source})\n"));
             }
-            if target_id != &crate_name {
-                output.push_str(&format!(
-                    "target_crate_name({target_id} {crate_name})\n"
-                ));
-            }
-            output.push_str(&format!(
-                "target_edition({target_id} EDITION {})\n",
-                package.edition
-            ));
-            output.push_str(&render_package_env(target_id, package));
-            if package.source.is_some() {
-                output.push_str(&format!(
-                    "target_compile_options({target_id} PRIVATE --cap-lints allow)\n"
-                ));
-            }
-            if let Some(node) = node_by_id.get(package.id.as_str()) {
-                let dep_names: std::collections::HashSet<&str> = node
-                    .deps
-                    .iter()
-                    .filter(|dep| {
-                        dep.kinds.iter().any(|kind| kind.is_none())
-                            && self.target_ids.contains_key(&dep.pkg)
-                    })
-                    .map(|dep| dep.name.as_str())
-                    .collect();
-                let base_features = self
-                    .unified_features
-                    .get(&package.id)
-                    .cloned()
-                    .unwrap_or_else(|| node.features.clone());
-                let features = effective_features(package, &base_features, &dep_names);
-                if !features.is_empty() {
-                    output.push_str(&format!(
-                        "target_features({target_id} PRIVATE {})\n",
-                        features.join(" ")
-                    ));
-                }
-                let mut deps = Vec::new();
-                for dep in &node.deps {
-                    if !dep.kinds.iter().any(|kind| kind.is_none()) {
-                        continue;
-                    }
-                    let Some(dep_target) = self.target_ids.get(&dep.pkg) else {
-                        continue;
-                    };
-                    deps.push(dep_target.clone());
-                    let dep_crate = self
-                        .crate_names
-                        .get(&dep.pkg)
-                        .cloned()
-                        .unwrap_or_else(|| dep.name.clone());
-                    if dep.name != dep_crate {
-                        output.push_str(&format!(
-                            "target_extern_alias({target_id} {} {dep_target})\n",
-                            dep.name
-                        ));
-                    }
-                }
-                deps.sort();
-                deps.dedup();
-                if !deps.is_empty() {
-                    output.push_str(&format!(
-                        "target_link_crates({target_id} PRIVATE {})\n",
-                        deps.join(" ")
-                    ));
-                }
-            }
-            if is_wasm {
-                output.push_str(&format!(
-                    "target_compile_options({target_id} PRIVATE --cfg=web_sys_unstable_apis)\n"
-                ));
-                if !self.host_set.contains(&package.id) {
-                    output.push_str(&format!(
-                        "target_compile_options({target_id} PRIVATE -C target-cpu=mvp)\n"
-                    ));
-                }
-            }
-
-            if let Some(script) = self.build_scripts.get(&package.id) {
-                let relative_script = relative_path(dir, Path::new(script));
-                output.push_str(&format!(
-                    "target_build_script({target_id} SOURCES {relative_script})\n"
-                ));
-                if let Some(deps) = self.build_deps.get(&package.id) {
-                    let dep_targets: Vec<&str> = deps
-                        .iter()
-                        .filter_map(|id| self.target_ids.get(id))
-                        .map(String::as_str)
-                        .collect();
-                    if !dep_targets.is_empty() {
-                        output.push_str(&format!(
-                            "target_build_dependencies({target_id} PRIVATE {})\n",
-                            dep_targets.join(" ")
-                        ));
-                    }
-                }
-            }
-            output.push('\n');
         }
-
-        if root_package.has_cdylib() && is_wasm {
-            output.push_str(&format!("wasm_bindgen({root_crate} OUT_DIR wasm)\n"));
-        }
-
-        Ok(output)
+        None => output.push_str(&format!(
+            "add_rust_executable({target_id} SOURCES {source})\n"
+        )),
     }
+    if target_id != &crate_name {
+            output.push_str(&format!(
+                "target_crate_name({target_id} {crate_name})\n"
+            ));
+        }
+        output.push_str(&format!(
+            "target_edition({target_id} EDITION {})\n",
+            package.edition
+        ));
+        output.push_str(&render_package_env(target_id, package));
+        if package.source.is_some() {
+            output.push_str(&format!(
+                "target_compile_options({target_id} PRIVATE --cap-lints allow)\n"
+            ));
+        }
+        let mut own_links: Vec<&str> = self_lib.into_iter().collect();
+    if let Some(node) = node_by_id.get(package.id.as_str()) {
+            let dep_names: std::collections::HashSet<&str> = node
+                .deps
+                .iter()
+                .filter(|dep| {
+                    dep.kinds.iter().any(|kind| kind.is_none())
+                        && self.target_ids.contains_key(&dep.pkg)
+                })
+                .map(|dep| dep.name.as_str())
+                .collect();
+            let base_features = self
+                .unified_features
+                .get(&package.id)
+                .cloned()
+                .unwrap_or_else(|| node.features.clone());
+            let features = effective_features(package, &base_features, &dep_names);
+            if !features.is_empty() {
+                output.push_str(&format!(
+                    "target_features({target_id} PRIVATE {})\n",
+                    features.join(" ")
+                ));
+            }
+            let mut deps = own_links.drain(..).map(str::to_string).collect::<Vec<_>>();
+            for dep in &node.deps {
+                if !dep.kinds.iter().any(|kind| kind.is_none()) {
+                    continue;
+                }
+                let Some(dep_target) = self.target_ids.get(&dep.pkg) else {
+                    continue;
+                };
+                deps.push(dep_target.clone());
+                let dep_crate = self
+                    .crate_names
+                    .get(&dep.pkg)
+                    .cloned()
+                    .unwrap_or_else(|| dep.name.clone());
+                if dep.name != dep_crate {
+                    output.push_str(&format!(
+                        "target_extern_alias({target_id} {} {dep_target})\n",
+                        dep.name
+                    ));
+                }
+            }
+            deps.sort();
+            deps.dedup();
+            if !deps.is_empty() {
+                output.push_str(&format!(
+                    "target_link_crates({target_id} PRIVATE {})\n",
+                    deps.join(" ")
+                ));
+            }
+        }
+        if is_wasm {
+            output.push_str(&format!(
+                "target_compile_options({target_id} PRIVATE --cfg=web_sys_unstable_apis)\n"
+            ));
+            if !self.host_set.contains(&package.id) {
+                output.push_str(&format!(
+                    "target_compile_options({target_id} PRIVATE -C target-cpu=mvp)\n"
+                ));
+            }
+        }
+
+        if let Some(script) = self.build_scripts.get(&package.id) {
+            let relative_script = relative_path(dir, Path::new(script));
+            output.push_str(&format!(
+                "target_build_script({target_id} SOURCES {relative_script})\n"
+            ));
+            if let Some(deps) = self.build_deps.get(&package.id) {
+                let dep_targets: Vec<&str> = deps
+                    .iter()
+                    .filter_map(|id| self.target_ids.get(id))
+                    .map(String::as_str)
+                    .collect();
+                if !dep_targets.is_empty() {
+                    output.push_str(&format!(
+                        "target_build_dependencies({target_id} PRIVATE {})\n",
+                        dep_targets.join(" ")
+                    ));
+                }
+            }
+        }
+    }
+
 }
 
 fn parse_package(value: &crate::json::Value) -> Option<MetaPackage> {
@@ -1890,6 +2090,12 @@ impl MetaPackage {
     }
 
 
+
+    fn binary_targets(&self) -> impl Iterator<Item = &MetaTarget> {
+        self.targets
+            .iter()
+            .filter(|target| target.kind.iter().any(|kind| kind == "bin"))
+    }
 
     fn has_proc_macro(&self) -> bool {
         self.targets.iter().any(|target| {
@@ -2115,7 +2321,8 @@ mod tests {
                 .into_iter()
                 .collect();
         let tree = CargoTree::default();
-        let unified = tree_features(&closure, &package_by_id, &tree, &root.id);
+        let roots: std::collections::HashSet<&str> = [root.id.as_str()].into_iter().collect();
+        let unified = tree_features(&closure, &package_by_id, &tree, &roots);
         let features = unified.get(&dep.id).unwrap();
         assert!(features.contains(&"extra".to_string()));
         assert!(features.contains(&"helper".to_string()));
@@ -2493,6 +2700,135 @@ local = { path = "../local" }
         assert!(output.contains("# Skipped Cargo dependencies"));
         assert!(output.contains("# - local: path dependency"));
         assert!(!output.contains("target_link_crates"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build a cargo-metadata `packages` entry for a local member.
+    fn fixture_package(dir: &Path, relative: &str, name: &str, bin: bool) -> String {
+        let root = dir.join(relative);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        let source_file = if bin { "main.rs" } else { "lib.rs" };
+        fs::write(root.join("src").join(source_file), "").unwrap();
+        let kind = if bin { "bin" } else { "lib" };
+        format!(
+            r#"{{"id": "path+file://{root}#0.1.0", "name": "{name}", "version": "0.1.0",
+                "edition": "2021", "manifest_path": "{manifest}",
+                "targets": [{{"kind": ["{kind}"], "crate_types": ["{kind}"],
+                             "src_path": "{src}"}}]}}"#,
+            root = root.display(),
+            manifest = root.join("Cargo.toml").display(),
+            src = root.join("src").join(source_file).display(),
+        )
+    }
+
+    #[test]
+    fn pure_workspace_manifest_converts_every_member() {
+        let dir = temp_project("pure-workspace");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\", \"apps/gamma\"]\n",
+        )
+        .unwrap();
+        let alpha = fixture_package(&dir, "crates/alpha", "alpha", false);
+        let beta = fixture_package(&dir, "crates/beta", "beta", false);
+        let gamma = fixture_package(&dir, "apps/gamma", "gamma", true);
+        let members = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|name| {
+                let relative = if *name == "gamma" {
+                    format!("apps/{name}")
+                } else {
+                    format!("crates/{name}")
+                };
+                format!(
+                    r#""path+file://{}#0.1.0""#,
+                    dir.join(relative).display()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let metadata = format!(
+            r#"{{"packages": [{alpha}, {beta}, {gamma}],
+                 "workspace_members": [{members}],
+                 "resolve": {{"nodes": [
+                    {{"id": "path+file://{}#0.1.0", "features": [], "deps": []}},
+                    {{"id": "path+file://{}#0.1.0", "features": [], "deps": []}},
+                    {{"id": "path+file://{}#0.1.0", "features": [], "deps": []}}]}}}}"#,
+            dir.join("crates/alpha").display(),
+            dir.join("crates/beta").display(),
+            dir.join("apps/gamma").display(),
+        );
+
+        let graph = MetadataGraph::parse(&metadata, &dir, None).unwrap();
+        assert_eq!(graph.roots.len(), 3);
+        let output = graph.render(&dir, None).unwrap();
+        assert!(output.contains("add_rust_library(alpha SOURCES"));
+        assert!(output.contains("add_rust_library(beta SOURCES"));
+        assert!(output.contains("add_rust_executable(gamma SOURCES"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_without_members_is_an_error() {
+        let dir = temp_project("workspace-no-members");
+        fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let alpha = fixture_package(&dir, "crates/alpha", "alpha", false);
+        let metadata = format!(
+            r#"{{"packages": [{alpha}], "resolve": {{"nodes": []}}}}"#
+        );
+
+        let error = match MetadataGraph::parse(&metadata, &dir, None) {
+            Ok(_) => panic!("a workspace without members must not convert"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("cannot determine workspace members"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_manifest_root_still_converts_only_its_own_closure() {
+        let dir = temp_project("package-root");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"crates/other\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "").unwrap();
+        let other = fixture_package(&dir, "crates/other", "other", false);
+        let metadata = format!(
+            r#"{{"packages": [
+                    {{"id": "path+file://{root}#0.1.0", "name": "app", "version": "0.1.0",
+                      "edition": "2021", "manifest_path": "{manifest}",
+                      "targets": [{{"kind": ["bin"], "crate_types": ["bin"],
+                                   "src_path": "{src}"}}]}},
+                    {other}],
+                 "workspace_members": ["path+file://{root}#0.1.0",
+                                       "path+file://{other_root}#0.1.0"],
+                 "resolve": {{"nodes": [
+                    {{"id": "path+file://{root}#0.1.0", "features": [], "deps": []}},
+                    {{"id": "path+file://{other_root}#0.1.0", "features": [], "deps": []}}]}}}}"#,
+            root = dir.display(),
+            manifest = dir.join("Cargo.toml").display(),
+            src = dir.join("src/main.rs").display(),
+            other_root = dir.join("crates/other").display(),
+        );
+
+        let graph = MetadataGraph::parse(&metadata, &dir, None).unwrap();
+        assert_eq!(graph.roots, vec!["path+file://".to_string() + &dir.display().to_string() + "#0.1.0"]);
+        let output = graph.render(&dir, None).unwrap();
+        assert!(output.contains("add_rust_executable(app SOURCES"));
+        assert!(!output.contains("add_rust_library(other"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
