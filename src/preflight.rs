@@ -644,7 +644,9 @@ fn run_metadata_check(
             command.env(name, value);
         }
         for cfg in &build_script.cfgs {
-            command.arg("--cfg").arg(cfg);
+            command
+                .arg("--cfg")
+                .arg(crate::build_script::cfg_flag(cfg));
         }
         for search in &build_script.link_search {
             command.arg("-L").arg(search);

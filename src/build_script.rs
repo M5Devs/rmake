@@ -40,16 +40,32 @@ pub struct BuildScriptOutput {
     pub warnings: Vec<String>,
 }
 
+/// rustc's `--cfg` argument for a `cargo:rustc-cfg` value.
+///
+/// rustc requires a value to be a string literal, so `key=value` becomes
+/// `key="value"`; bare keys such as `unix` pass through unchanged.
+pub fn cfg_flag(cfg: &str) -> String {
+    let Some((key, value)) = cfg.split_once('=') else {
+        return cfg.to_string();
+    };
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        return cfg.to_string();
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("{key}=\"{escaped}\"")
+}
+
 impl BuildScriptOutput {
     /// Rustc flags contributed by this build script.
     pub fn rustc_flags(&self) -> Vec<String> {
         let mut flags = Vec::new();
         for cfg in &self.cfgs {
+            let flag = cfg_flag(cfg);
             flags.push("--cfg".to_string());
-            flags.push(if cfg.contains('=') {
-                format!("'{}'", cfg.replace('\'', "'\\''"))
+            flags.push(if flag.contains('=') {
+                format!("'{}'", flag.replace('\'', "'\\''"))
             } else {
-                cfg.clone()
+                flag
             });
         }
         for search in &self.link_search {
@@ -164,14 +180,7 @@ fn compile_build_dependency(
             artifacts,
             stack,
         )?;
-        let dependency_library = rmakefile
-            .libraries
-            .iter()
-            .find(|library| &library.name == dependency);
-        let key = dependency_library
-            .map(crate_name_of)
-            .unwrap_or_else(|| dependency.replace('-', "_"));
-        externs.insert(key, artifact);
+        externs.insert(extern_name(rmakefile, name, dependency), artifact);
     }
 
     if let Some(script) = rmakefile
@@ -202,9 +211,15 @@ fn compile_build_dependency(
     Ok(artifact)
 }
 
-/// Rustc crate name: hyphens become underscores.
-fn crate_name_of(library: &crate::parser::RustLibrary) -> String {
-    library.name.replace('-', "_")
+/// Name a dependency is imported under: a `target_extern_alias` rename wins,
+/// then the target's real crate name (`syn_2_0_105` is `syn`), then its id.
+fn extern_name(rmakefile: &RMakefile, dependent: &str, dependency: &str) -> String {
+    rmakefile
+        .extern_aliases
+        .iter()
+        .find(|alias| alias.target == dependent && alias.dependency == dependency)
+        .map(|alias| alias.alias.clone())
+        .unwrap_or_else(|| crate::generator::internal_crate_name(rmakefile, dependency))
 }
 
 /// Environment Cargo exposes to `rustc` when compiling a package: the
@@ -275,7 +290,7 @@ fn compile_host_library(
         "--crate-type".into(),
         library.crate_type.clone(),
         "--crate-name".into(),
-        crate_name_of(library),
+        crate::generator::internal_crate_name(rmakefile, &library.name),
         "--cap-lints".into(),
         "allow".into(),
     ]);
@@ -288,7 +303,7 @@ fn compile_host_library(
     if let Some(script) = script {
         for cfg in &script.cfgs {
             flags.push("--cfg".into());
-            flags.push(cfg.clone());
+            flags.push(cfg_flag(cfg));
         }
     }
     if library.crate_type == "proc-macro" {
@@ -419,16 +434,12 @@ pub fn execute_all_in(
         let build_deps: HashMap<String, String> = declared
             .iter()
             .filter_map(|dependency| {
-                let library = rmakefile
-                    .libraries
-                    .iter()
-                    .find(|library| &library.name == dependency);
-                let key = library
-                    .map(crate_name_of)
-                    .unwrap_or_else(|| dependency.replace('-', "_"));
-                host_artifacts
-                    .get(dependency)
-                    .map(|artifact| (key, artifact.clone()))
+                host_artifacts.get(dependency).map(|artifact| {
+                    (
+                        extern_name(rmakefile, &script.target, dependency),
+                        artifact.clone(),
+                    )
+                })
             })
             .collect();
         // A dependency's own build script may already have run on demand.
@@ -1365,6 +1376,198 @@ mod tests {
             vec!["asc_greeting=hi from asc", "asc_package=declared_pkg"]
         );
         assert!(dir.join("host/libasc.rlib").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quotes_cfg_values_for_rustc() {
+        let output = BuildScriptOutput {
+            cfgs: vec![
+                "has_generated".to_string(),
+                "foo=bar".to_string(),
+                "spaced=a b".to_string(),
+                "quoted=\"already\"".to_string(),
+            ],
+            ..BuildScriptOutput::default()
+        };
+        assert_eq!(
+            output.rustc_flags(),
+            vec![
+                "--cfg".to_string(),
+                "has_generated".to_string(),
+                "--cfg".to_string(),
+                "'foo=\"bar\"'".to_string(),
+                "--cfg".to_string(),
+                "'spaced=\"a b\"'".to_string(),
+                "--cfg".to_string(),
+                "'quoted=\"already\"'".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_transitive_host_dependencies() {
+        let dir = temp_dir("transitive-host-deps");
+        fs::create_dir_all(dir.join("helper/src")).unwrap();
+        fs::create_dir_all(dir.join("tool/src")).unwrap();
+        fs::write(
+            dir.join("helper/src/lib.rs"),
+            "pub fn helper() -> &'static str { \"helped\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tool/src/lib.rs"),
+            "pub fn tool() -> String { format!(\"tool: {}\", host_helper_lib::helper()) }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n\
+             assert_eq!(host_tool::tool(), \"tool: helped\");\n\
+             println!(\"cargo:rustc-cfg=tool_ok\");\n\
+             }\n",
+        )
+        .unwrap();
+        let mut makefile = RMakefile::default();
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "host_helper_lib".to_string(),
+            sources: vec!["helper/src/lib.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "host_tool".to_string(),
+            sources: vec!["tool/src/lib.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.links.push(crate::parser::LinkCrates {
+            target: "host_tool".to_string(),
+            dependencies: vec!["host_helper_lib".to_string()],
+        });
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        makefile
+            .build_dependencies
+            .push(crate::parser::BuildDependencies {
+                target: "demo".to_string(),
+                dependencies: vec!["host_tool".to_string()],
+            });
+
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        assert_eq!(makefile.build_script_outputs[0].cfgs, vec!["tool_ok"]);
+        assert!(dir.join("host/libhost_helper_lib.rlib").is_file());
+        assert!(dir.join("host/libhost_tool.rlib").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn links_version_suffixed_host_dependency_under_its_crate_name() {
+        let dir = temp_dir("versioned-host-dep");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/dup.rs"), "pub fn two() -> u32 { 2 }\n").unwrap();
+        fs::write(
+            dir.join("src/tool.rs"),
+            "pub fn tool() -> u32 { dup::two() }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n\
+             assert_eq!(tool::tool(), 2);\n\
+             println!(\"cargo:rustc-cfg=tool_ok\");\n\
+             }\n",
+        )
+        .unwrap();
+        let mut makefile = RMakefile::default();
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "dup_2_0_0".to_string(),
+            sources: vec!["src/dup.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile
+            .target_crate_names
+            .push(crate::parser::TargetCrateName {
+                target: "dup_2_0_0".to_string(),
+                crate_name: "dup".to_string(),
+            });
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "tool".to_string(),
+            sources: vec!["src/tool.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.links.push(crate::parser::LinkCrates {
+            target: "tool".to_string(),
+            dependencies: vec!["dup_2_0_0".to_string()],
+        });
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        makefile
+            .build_dependencies
+            .push(crate::parser::BuildDependencies {
+                target: "demo".to_string(),
+                dependencies: vec!["tool".to_string()],
+            });
+
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        assert_eq!(makefile.build_script_outputs[0].cfgs, vec!["tool_ok"]);
+        assert!(dir.join("host/libdup_2_0_0.rlib").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn honours_extern_alias_for_host_dependencies() {
+        let dir = temp_dir("host-dep-alias");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/dup.rs"), "pub fn one() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            dir.join("src/tool.rs"),
+            "pub fn tool() -> u32 { renamed::one() }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n\
+             assert_eq!(tool::tool(), 1);\n\
+             println!(\"cargo:rustc-cfg=tool_ok\");\n\
+             }\n",
+        )
+        .unwrap();
+        let mut makefile = RMakefile::default();
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "dup_1_0_0".to_string(),
+            sources: vec!["src/dup.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "tool".to_string(),
+            sources: vec!["src/tool.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.links.push(crate::parser::LinkCrates {
+            target: "tool".to_string(),
+            dependencies: vec!["dup_1_0_0".to_string()],
+        });
+        makefile.extern_aliases.push(crate::parser::ExternAlias {
+            target: "tool".to_string(),
+            alias: "renamed".to_string(),
+            dependency: "dup_1_0_0".to_string(),
+        });
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        makefile
+            .build_dependencies
+            .push(crate::parser::BuildDependencies {
+                target: "demo".to_string(),
+                dependencies: vec!["tool".to_string()],
+            });
+
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        assert_eq!(makefile.build_script_outputs[0].cfgs, vec!["tool_ok"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
