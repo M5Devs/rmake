@@ -182,13 +182,14 @@ fn compile_build_dependency(
         if !outputs.iter().any(|output| output.target == name) {
             let features = target_features(rmakefile, name);
             let envs = target_envs(rmakefile, name);
+            let links = target_links(rmakefile, name);
             let edition = Some(crate::generator::target_edition(
                 rmakefile,
                 name,
                 default_edition(rmakefile),
             ));
             let output = run_one(
-                script, root, release, host, host, &features, &envs, &externs, edition,
+                script, root, release, host, host, &features, &envs, links, &externs, edition,
             )?;
             outputs.push(output);
         }
@@ -399,6 +400,7 @@ pub fn execute_all_in(
         }
         let features = target_features(rmakefile, &script.target);
         let envs = target_envs(rmakefile, &script.target);
+        let links = target_links(rmakefile, &script.target);
         let script_triple = if host_targets.contains(&script.target) {
             host.as_str()
         } else {
@@ -412,6 +414,7 @@ pub fn execute_all_in(
             &host,
             &features,
             &envs,
+            links,
             &build_deps,
             Some(crate::generator::target_edition(
                 rmakefile,
@@ -443,6 +446,7 @@ fn run_one(
     host_triple: &str,
     features: &[String],
     package_envs: &[(String, String)],
+    links: Option<&str>,
     build_deps: &HashMap<String, String>,
     edition: Option<&str>,
 ) -> Result<BuildScriptOutput> {
@@ -524,6 +528,7 @@ fn run_one(
         &script.target,
         features,
         package_envs,
+        links,
     )?;
 
     let mut parsed = BuildScriptOutput {
@@ -589,6 +594,15 @@ fn target_envs(rmakefile: &RMakefile, target: &str) -> Vec<(String, String)> {
         .filter(|env| env.target == target)
         .map(|env| (env.name.clone(), env.value.clone()))
         .collect()
+}
+
+/// `package.links` value declared for a target, if any.
+fn target_links<'a>(rmakefile: &'a RMakefile, target: &str) -> Option<&'a str> {
+    rmakefile
+        .target_links
+        .iter()
+        .find(|links| links.target == target)
+        .map(|links| links.links.as_str())
 }
 
 /// `CARGO_CFG_*` variables for a target triple.
@@ -918,6 +932,7 @@ fn run_build_script(
     target_name: &str,
     features: &[String],
     package_envs: &[(String, String)],
+    links: Option<&str>,
 ) -> Result<std::process::Output> {
     let mut command = Command::new(binary);
     command
@@ -933,6 +948,9 @@ fn run_build_script(
         .env("CARGO_PKG_VERSION", "0.0.0")
         .env("RUSTC", "rustc")
         .env("NUM_JOBS", "1");
+    if let Some(links) = links {
+        command.env("CARGO_MANIFEST_LINKS", links);
+    }
     for (name, value) in target_cfg_env(target_triple) {
         command.env(name, value);
     }
@@ -1322,6 +1340,38 @@ mod tests {
         .unwrap();
         execute_all_in(&mut makefile, &dir, false, None).unwrap();
         assert_eq!(fs::read_to_string(dir.join("runs.txt")).unwrap(), "2\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passes_cargo_manifest_links_to_build_script() {
+        let dir = temp_dir("manifest-links");
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n\
+             assert_eq!(\n\
+                 std::env::var(\"CARGO_MANIFEST_LINKS\").unwrap(),\n\
+                 \"test_manifest_links\"\n\
+             );\n\
+             let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+             std::fs::write(std::path::Path::new(&out).join(\"generated.rs\"), \"\").unwrap();\n\
+             }\n",
+        )
+        .unwrap();
+        let mut makefile = RMakefile::default();
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        makefile.target_links.push(crate::parser::TargetLinks {
+            target: "demo".to_string(),
+            links: "test_manifest_links".to_string(),
+        });
+
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        let output = output_for(&makefile, "demo").expect("build script output");
+        let generated = std::path::Path::new(&output.out_dir).join("generated.rs");
+        assert!(generated.is_file(), "build script output missing: {generated:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

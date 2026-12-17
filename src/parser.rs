@@ -154,6 +154,16 @@ pub struct TargetFeatures {
     pub features: Vec<String>,
 }
 
+/// A single `target_links_name(<target> <links>)` declaration.
+///
+/// Mirrors Cargo's `package.links`; the value is exported to the target's
+/// build script as `CARGO_MANIFEST_LINKS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetLinks {
+    pub target: String,
+    pub links: String,
+}
+
 /// A single `target_env(<target> <NAME> <value>)` declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetEnv {
@@ -251,6 +261,7 @@ pub struct RMakefile {
     pub build_dependencies: Vec<BuildDependencies>,
     pub compile_options: Vec<CompileOptions>,
     pub target_envs: Vec<TargetEnv>,
+    pub target_links: Vec<TargetLinks>,
     pub target_linkers: Vec<TargetLinker>,
     pub fetches: Vec<FetchCrate>,
     pub fetch_gits: Vec<FetchGit>,
@@ -536,6 +547,11 @@ pub fn parse(content: &str) -> Result<RMakefile> {
                     .target_envs
                     .push(parse_target_env(args, lineno + 1)?);
             }
+            "target_links_name" => {
+                makefile
+                    .target_links
+                    .push(parse_target_links(args, lineno + 1)?);
+            }
             "target_features" => {
                 makefile
                     .target_features
@@ -740,6 +756,7 @@ fn merge_makefile(root: &mut RMakefile, child: RMakefile) -> Result<()> {
     root.links.extend(child.links);
     root.compile_options.extend(child.compile_options);
     root.target_envs.extend(child.target_envs);
+    root.target_links.extend(child.target_links);
     root.target_linkers.extend(child.target_linkers);
     root.fetches.extend(child.fetches);
     root.fetch_gits.extend(child.fetch_gits);
@@ -871,6 +888,12 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                     features,
                 });
             }
+            if let Some(links) = table.get("links").and_then(crate::toml::Value::as_str) {
+                makefile.target_links.push(TargetLinks {
+                    target: name.clone(),
+                    links: links.to_string(),
+                });
+            }
             makefile.executables.push(RustExecutable { name, sources });
         }
     }
@@ -906,6 +929,12 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                     features,
                 });
             }
+            if let Some(links) = table.get("links").and_then(crate::toml::Value::as_str) {
+                makefile.target_links.push(TargetLinks {
+                    target: name.clone(),
+                    links: links.to_string(),
+                });
+            }
             makefile.libraries.push(RustLibrary {
                 name,
                 sources,
@@ -937,6 +966,12 @@ pub fn parse_toml(content: &str) -> Result<RMakefile> {
                 makefile.target_features.push(TargetFeatures {
                     target: name.clone(),
                     features,
+                });
+            }
+            if let Some(links) = table.get("links").and_then(crate::toml::Value::as_str) {
+                makefile.target_links.push(TargetLinks {
+                    target: name.clone(),
+                    links: links.to_string(),
                 });
             }
             makefile.tests.push(RustTest { name, sources });
@@ -1234,6 +1269,17 @@ fn parse_build_dependencies(args: &str, lineno: usize) -> Result<BuildDependenci
     Ok(BuildDependencies {
         target: tokens[0].to_string(),
         dependencies: tokens[2..].iter().map(|token| token.to_string()).collect(),
+    })
+}
+
+fn parse_target_links(args: &str, lineno: usize) -> Result<TargetLinks> {
+    let tokens = split_quoted(args);
+    if tokens.len() != 2 {
+        bail!("expected '<target> <links>' at line {lineno}");
+    }
+    Ok(TargetLinks {
+        target: unquote(&tokens[0]).to_string(),
+        links: unquote(&tokens[1]).to_string(),
     })
 }
 
@@ -2051,6 +2097,46 @@ add_rust_executable(hello SOURCES src/main.rs) # inline comment
 ";
         let makefile = parse(content).unwrap();
         assert_eq!(makefile.executables[0].sources, vec!["src/main.rs"]);
+    }
+
+    #[test]
+    fn parse_target_links_name() {
+        let content = "\
+project(demo EDITION 2021)
+add_rust_library(demo SOURCES src/lib.rs)
+target_links_name(demo test_manifest_links)
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(
+            makefile.target_links,
+            vec![TargetLinks {
+                target: "demo".to_string(),
+                links: "test_manifest_links".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_toml_links() {
+        let content = "\
+[project]
+name = \"demo\"
+edition = \"2021\"
+
+[[lib]]
+name = \"demo\"
+sources = [\"src/lib.rs\"]
+links = \"test_manifest_links\"
+";
+        let makefile = parse_toml(content).unwrap();
+        assert_eq!(makefile.libraries[0].name, "demo");
+        assert_eq!(
+            makefile.target_links,
+            vec![TargetLinks {
+                target: "demo".to_string(),
+                links: "test_manifest_links".to_string(),
+            }]
+        );
     }
 
     #[test]

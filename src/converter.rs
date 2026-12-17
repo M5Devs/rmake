@@ -45,6 +45,8 @@ pub struct CargoProject {
     pub build_script: Option<String>,
     /// Whether `package.build = false` explicitly disabled build scripts.
     pub build_script_disabled: bool,
+    /// `package.links`, exported to the build script as `CARGO_MANIFEST_LINKS`.
+    pub links: Option<String>,
     /// Compatible crates.io dependencies, sorted by crate name.
     pub dependencies: Vec<Dependency>,
     /// Dependencies that cannot be represented directly, with the reason.
@@ -98,6 +100,10 @@ pub fn parse_cargo_toml(content: &str) -> Result<CargoProject> {
             .map(str::to_string),
         build_script_disabled: package_table.get("build").and_then(toml::Value::as_bool)
             == Some(false),
+        links: package_table
+            .get("links")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string),
         dependencies,
         skipped,
     })
@@ -166,6 +172,10 @@ pub fn parse_cargo_toml_with_workspace(
             .map(str::to_string),
         build_script_disabled: package_table.get("build").and_then(toml::Value::as_bool)
             == Some(false),
+        links: package_table
+            .get("links")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string),
         dependencies,
         skipped,
     })
@@ -433,6 +443,21 @@ pub fn render(project: &CargoProject) -> String {
             "add_rust_executable({} SOURCES src/main.rs)\n",
             project.crate_name
         ));
+    }
+    if let Some(links) = &project.links {
+        if project.has_lib {
+            output.push_str(&format!(
+                "target_links_name({library_name} {})\n",
+                links_token(links)
+            ));
+        }
+        if project.has_bin {
+            output.push_str(&format!(
+                "target_links_name({} {})\n",
+                project.crate_name,
+                links_token(links)
+            ));
+        }
     }
     if let Some(build_script) = &project.build_script {
         output.push_str("\n# Cargo build script migrated to native RMake execution.\n");
@@ -861,6 +886,15 @@ fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Emit a `target_links_name` value, quoting it when it is not a bare token.
+fn links_token(value: &str) -> String {
+    if value.chars().any(char::is_whitespace) {
+        quote_arg(value)
+    } else {
+        escape(value)
+    }
+}
+
 /// Convert a Cargo workspace member using `cargo metadata` as the dependency
 /// graph oracle.
 ///
@@ -1051,6 +1085,8 @@ struct MetaPackage {
     edition: String,
     manifest_path: String,
     source: Option<String>,
+    /// `package.links` from `cargo metadata`.
+    links: Option<String>,
     targets: Vec<MetaTarget>,
     authors: Vec<String>,
     description: Option<String>,
@@ -1902,6 +1938,12 @@ impl MetadataGraph {
             }
         }
 
+        if let Some(links) = &package.links {
+            output.push_str(&format!(
+                "target_links_name({target_id} {})\n",
+                links_token(links)
+            ));
+        }
         if let Some(script) = self.build_scripts.get(&package.id) {
             let relative_script = relative_path(dir, Path::new(script));
             output.push_str(&format!(
@@ -1950,6 +1992,10 @@ fn parse_package(value: &crate::json::Value) -> Option<MetaPackage> {
         manifest_path: value.get("manifest_path")?.as_str()?.to_string(),
         source: value
             .get("source")
+            .and_then(crate::json::Value::as_str)
+            .map(str::to_string),
+        links: value
+            .get("links")
             .and_then(crate::json::Value::as_str)
             .map(str::to_string),
         authors: string_array(value.get("authors")),
@@ -2213,6 +2259,7 @@ mod tests {
             name: name.to_string(),
             version: "0.1.0".to_string(),
             source: None,
+            links: None,
             manifest_path: format!("/tmp/{name}/Cargo.toml"),
             authors: vec![],
             description: None,
@@ -2478,6 +2525,60 @@ target_link_crates(demo PRIVATE anyhow serde)
         assert!(output.contains("add_rust_library(math SOURCES src/lib.rs)\n"));
         assert!(output.contains("target_link_crates(math PRIVATE anyhow)\n"));
         assert!(!output.contains("add_rust_executable"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_package_links_from_manifest() {
+        let dir = temp_project("links");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nedition = \"2021\"\nlinks = \"test_manifest_links\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let output = convert_dir(&dir).unwrap();
+        assert!(
+            output.contains("target_links_name(demo_lib test_manifest_links)\n"),
+            "{output}"
+        );
+        assert!(
+            output.contains("target_links_name(demo test_manifest_links)\n"),
+            "{output}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_package_links_from_metadata() {
+        let dir = temp_project("metadata-links");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nlinks = \"test_manifest_links\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        let root = dir.display();
+        let metadata = format!(
+            r#"{{"packages": [{{"id": "path+file://{root}#0.1.0", "name": "demo",
+                "version": "0.1.0", "edition": "2021", "links": "test_manifest_links",
+                "manifest_path": "{manifest}",
+                "targets": [{{"kind": ["lib"], "crate_types": ["lib"],
+                             "src_path": "{src}"}}]}}],
+                "resolve": {{"nodes": [{{"id": "path+file://{root}#0.1.0",
+                                        "features": [], "deps": []}}]}}}}"#,
+            root = root,
+            manifest = dir.join("Cargo.toml").display(),
+            src = dir.join("src/lib.rs").display(),
+        );
+        let graph = MetadataGraph::parse(&metadata, &dir, None).unwrap();
+        let output = graph.render(&dir, None).unwrap();
+        assert!(
+            output.contains("target_links_name(demo test_manifest_links)\n"),
+            "{output}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
