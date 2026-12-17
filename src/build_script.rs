@@ -10,7 +10,7 @@ use crate::hash::sha256_hex;
 use crate::parser::{BuildScript, RMakefile};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
@@ -207,6 +207,40 @@ fn crate_name_of(library: &crate::parser::RustLibrary) -> String {
     library.name.replace('-', "_")
 }
 
+/// Environment Cargo exposes to `rustc` when compiling a package: the
+/// target's declared `target_env` values plus the manifest directory and
+/// package name, which `env!()` reads at compile time.
+fn host_compile_envs(
+    rmakefile: &RMakefile,
+    library: &crate::parser::RustLibrary,
+    root: &Path,
+) -> Vec<(String, String)> {
+    let mut envs = target_envs(rmakefile, &library.name);
+    if !envs.iter().any(|(key, _)| key == "CARGO_MANIFEST_DIR") {
+        if let Some(dir) = crate_dir(root, library) {
+            envs.push((
+                "CARGO_MANIFEST_DIR".to_string(),
+                dir.display().to_string(),
+            ));
+        }
+    }
+    if !envs.iter().any(|(key, _)| key == "CARGO_PKG_NAME") {
+        envs.push(("CARGO_PKG_NAME".to_string(), library.name.clone()));
+    }
+    envs
+}
+
+/// Directory Cargo would treat as the package root for a host library.
+fn crate_dir(root: &Path, library: &crate::parser::RustLibrary) -> Option<PathBuf> {
+    let source = root.join(library.sources.first()?);
+    let start = source.parent()?;
+    let manifest = start
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .find(|dir| dir.join("Cargo.toml").is_file());
+    Some(manifest.unwrap_or(start).to_path_buf())
+}
+
 fn compile_host_library(
     rmakefile: &RMakefile,
     library: &crate::parser::RustLibrary,
@@ -304,6 +338,9 @@ fn compile_host_library(
 
     let mut command = Command::new("rustc");
     command.current_dir(root);
+    for (name, value) in host_compile_envs(rmakefile, library, root) {
+        command.env(name, value);
+    }
     if let Some(script) = script {
         command.env(
             "OUT_DIR",
@@ -1267,6 +1304,67 @@ mod tests {
         let output = &makefile.build_script_outputs[0];
         assert_eq!(output.cfgs, vec!["dep_value=hi from dep"]);
         assert!(dir.join("host/libhelper_dep.rlib").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiles_build_dependency_with_manifest_dir_env() {
+        let dir = temp_dir("build-dep-manifest-dir");
+        fs::create_dir_all(dir.join("tools/asc/src")).unwrap();
+        fs::create_dir_all(dir.join("tools/asc/data")).unwrap();
+        fs::write(
+            dir.join("tools/asc/Cargo.toml"),
+            "[package]\nname = \"asc\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("tools/asc/data/greeting.txt"), "hi from asc").unwrap();
+        fs::write(
+            dir.join("tools/asc/src/lib.rs"),
+            "pub const GREETING: &str = include_str!(concat!(\n\
+                 env!(\"CARGO_MANIFEST_DIR\"),\n\
+                 \"/data/greeting.txt\"\n\
+             ));\n\
+             pub const PACKAGE: &str = env!(\"CARGO_PKG_NAME\");\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n\
+             println!(\"cargo:rustc-cfg=asc_greeting={}\", asc::GREETING);\n\
+             println!(\"cargo:rustc-cfg=asc_package={}\", asc::PACKAGE);\n\
+             }\n",
+        )
+        .unwrap();
+        let mut makefile = RMakefile::default();
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "asc".to_string(),
+            sources: vec!["tools/asc/src/lib.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        makefile
+            .build_dependencies
+            .push(crate::parser::BuildDependencies {
+                target: "demo".to_string(),
+                dependencies: vec!["asc".to_string()],
+            });
+        // A declared `target_env` wins over the derived package directory.
+        makefile.target_envs.push(crate::parser::TargetEnv {
+            target: "asc".to_string(),
+            name: "CARGO_PKG_NAME".to_string(),
+            value: "declared_pkg".to_string(),
+        });
+
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        let output = &makefile.build_script_outputs[0];
+        assert_eq!(
+            output.cfgs,
+            vec!["asc_greeting=hi from asc", "asc_package=declared_pkg"]
+        );
+        assert!(dir.join("host/libasc.rlib").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 
