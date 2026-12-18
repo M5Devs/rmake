@@ -1260,18 +1260,34 @@ fn tree_features(
     package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
     tree: &CargoTree,
     roots: &std::collections::HashSet<&str>,
+    node_by_id: &std::collections::HashMap<&str, &MetaNode>,
 ) -> std::collections::HashMap<String, Vec<String>> {
     let mut unified: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
         std::collections::HashMap::new();
+    // `cargo tree` prints features per package *name*, so two versions of one
+    // crate would otherwise share a feature set. Their resolved features are
+    // only trustworthy when the name is unique; the metadata graph knows them
+    // per package id either way.
+    let mut name_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for id in closure {
+        if let Some(package) = package_by_id.get(id.as_str()) {
+            *name_counts.entry(package.name.as_str()).or_default() += 1;
+        }
+    }
     for id in closure {
         let Some(package) = package_by_id.get(id.as_str()) else {
             continue;
         };
-        let mut features: std::collections::BTreeSet<String> = tree
-            .features
-            .get(&package.name)
-            .map(|features| features.iter().cloned().collect())
+        let mut features: std::collections::BTreeSet<String> = node_by_id
+            .get(id.as_str())
+            .map(|node| node.features.iter().cloned().collect())
             .unwrap_or_default();
+        if name_counts.get(package.name.as_str()) == Some(&1) {
+            if let Some(tree_features) = tree.features.get(&package.name) {
+                features.extend(tree_features.iter().cloned());
+            }
+        }
         if roots.contains(id.as_str()) {
             features.insert("default".to_string());
         }
@@ -1698,7 +1714,9 @@ impl MetadataGraph {
         }
 
         let unified_features = match tree {
-            Some(tree) => tree_features(&closure, &package_by_id, tree, &root_set),
+            Some(tree) => {
+                tree_features(&closure, &package_by_id, tree, &root_set, &node_by_id)
+            }
             None => unify_features(&closure, &package_by_id, &node_by_id),
         };
 
@@ -2448,13 +2466,54 @@ mod tests {
                 .collect();
         let tree = CargoTree::default();
         let roots: std::collections::HashSet<&str> = [root.id.as_str()].into_iter().collect();
-        let unified = tree_features(&closure, &package_by_id, &tree, &roots);
+        let unified = tree_features(
+            &closure,
+            &package_by_id,
+            &tree,
+            &roots,
+            &std::collections::HashMap::new(),
+        );
         let features = unified.get(&dep.id).unwrap();
         assert!(features.contains(&"extra".to_string()));
         assert!(features.contains(&"helper".to_string()));
         assert!(!features.contains(&"default".to_string()));
         let root_features = unified.get(&root.id).unwrap();
         assert!(root_features.contains(&"default".to_string()));
+    }
+
+    #[test]
+    fn tree_features_do_not_leak_between_versions_of_one_crate() {
+        let mut old = meta_package("dep", &[]);
+        old.id = "path+file:///tmp/dep#dep@0.1.0".to_string();
+        old.version = "0.1.0".to_string();
+        let mut new = meta_package("dep", &[]);
+        new.id = "path+file:///tmp/dep#dep@0.2.0".to_string();
+        new.version = "0.2.0".to_string();
+
+        let mut tree = CargoTree::default();
+        tree.features
+            .insert("dep".to_string(), vec!["suggestions".to_string()]);
+        let node = MetaNode {
+            id: new.id.clone(),
+            features: vec!["suggestions".to_string()],
+            deps: vec![],
+        };
+
+        let closure: std::collections::HashSet<String> =
+            [old.id.clone(), new.id.clone()].into_iter().collect();
+        let package_by_id: std::collections::HashMap<&str, &MetaPackage> =
+            [(&*old.id, &old), (&*new.id, &new)].into_iter().collect();
+        let node_by_id: std::collections::HashMap<&str, &MetaNode> =
+            [(&*new.id, &node)].into_iter().collect();
+        let unified = tree_features(
+            &closure,
+            &package_by_id,
+            &tree,
+            &std::collections::HashSet::new(),
+            &node_by_id,
+        );
+        assert!(unified[&new.id].contains(&"suggestions".to_string()));
+        assert!(!unified[&old.id].contains(&"suggestions".to_string()));
     }
 
     #[test]

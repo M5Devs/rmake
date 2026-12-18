@@ -514,11 +514,10 @@ pub fn generate(
     // for native builds: a `build.rs` always runs on the host.
     let build_dep_set = collect_build_deps(rmakefile, &link_deps);
     let host_set = if target.is_some() || !build_dep_set.is_empty() {
-        let mut set = if target.is_some() {
-            collect_host_deps(rmakefile, &link_deps)
-        } else {
-            HashSet::new()
-        };
+        // A proc-macro and everything it links runs on the host, so it needs
+        // its own `host/` copies as soon as any crate is host-only: mixing a
+        // host `syn` with the target `proc_macro2` is rejected by rustc.
+        let mut set = collect_host_deps(rmakefile, &link_deps);
         set.extend(build_dep_set.iter().cloned());
         set
     } else {
@@ -725,14 +724,24 @@ pub fn generate(
             && (!host_set.contains(&library.name) || target_set.contains(&library.name));
 
         if build_target {
+            // A proc-macro is a host tool, so every crate it links must come
+            // from `host/`: mixing a host `syn` with the target `proc_macro2`
+            // makes rustc reject the pair as incompatible.
+            let prefer_host = library.crate_type == "proc-macro";
             let metadata_deps = dependency_outputs(
                 &rust_deps,
                 &library_metadata,
                 &host_metadata,
                 &target_set,
+                prefer_host,
             );
-            let dep_outputs =
-                dependency_outputs(&rust_deps, &library_outputs, &host_outputs, &target_set);
+            let dep_outputs = dependency_outputs(
+                &rust_deps,
+                &library_outputs,
+                &host_outputs,
+                &target_set,
+                prefer_host,
+            );
             let extern_outputs = if is_rlib {
                 &metadata_deps
             } else {
@@ -879,6 +888,7 @@ pub fn generate(
                 &host_metadata,
                 &host_outputs,
                 &HashSet::new(),
+                true,
             );
             let extern_outputs = if is_rlib {
                 &metadata_deps
@@ -995,7 +1005,13 @@ pub fn generate(
             })
             .map(|s| s.as_str())
             .collect();
-        let dep_outputs = dependency_outputs(&rust_deps, &library_outputs, &host_outputs, &target_set);
+        let dep_outputs = dependency_outputs(
+            &rust_deps,
+            &library_outputs,
+            &host_outputs,
+            &target_set,
+            false,
+        );
         let build_script = crate::build_script::output_for(rmakefile, &executable.name);
         let implicit =
             implicit_inputs(build_script, None, &dep_refs, &c_lib_names, &dep_outputs);
@@ -1085,7 +1101,13 @@ pub fn generate(
             })
             .map(|s| s.as_str())
             .collect();
-        let dep_outputs = dependency_outputs(&rust_deps, &library_outputs, &host_outputs, &target_set);
+        let dep_outputs = dependency_outputs(
+            &rust_deps,
+            &library_outputs,
+            &host_outputs,
+            &target_set,
+            false,
+        );
         let build_script = crate::build_script::output_for(rmakefile, &test.name);
         let implicit =
             implicit_inputs(build_script, None, &dep_refs, &c_lib_names, &dep_outputs);
@@ -1187,14 +1209,28 @@ pub fn generate(
     // (the crate the RMakefile is named after, which for a converted Cargo
     // workspace is the root package), otherwise the first cdylib, otherwise
     // the first library/C lib/C++ lib.
-    let project_library = rmakefile.project.as_ref().and_then(|project| {
-        let root = normalized_crate_name(&project.name);
+    let project_name = rmakefile
+        .project
+        .as_ref()
+        .map(|project| normalized_crate_name(&project.name));
+    let project_library = project_name.as_ref().and_then(|root| {
         rmakefile
             .libraries
             .iter()
-            .find(|library| normalized_crate_name(&library.name) == root)
+            .find(|library| &normalized_crate_name(&library.name) == root)
     });
-    if let Some(first) = rmakefile.executables.first() {
+    // `project()` names the package the build is for, which in a workspace is
+    // the default member. Prefer its binary over whichever executable happens
+    // to be declared first, since that is often a build-dependency tool.
+    let project_executable = project_name.as_ref().and_then(|root| {
+        rmakefile
+            .executables
+            .iter()
+            .find(|executable| &normalized_crate_name(&executable.name) == root)
+    });
+    if let Some(executable) = project_executable {
+        writeln!(out, "default {}", executable.name)?;
+    } else if let Some(first) = rmakefile.executables.first() {
         writeln!(out, "default {}", first.name)?;
     } else if let Some(root) = project_library {
         writeln!(out, "default {}", library_output_for(root, target, &host_outputs))?;
@@ -1690,11 +1726,12 @@ fn dependency_outputs(
     library_outputs: &HashMap<String, String>,
     host_outputs: &HashMap<String, String>,
     target_set: &HashSet<String>,
+    prefer_host: bool,
 ) -> HashMap<String, String> {
     deps.iter()
         .filter_map(|dep| {
             if let Some(output) = host_outputs.get(*dep) {
-                if !target_set.contains(*dep) {
+                if prefer_host || !target_set.contains(*dep) {
                     return Some(((*dep).to_string(), output.clone()));
                 }
             }
