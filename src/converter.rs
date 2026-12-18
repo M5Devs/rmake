@@ -1216,7 +1216,17 @@ fn effective_features(
                 .filter_map(|value| value.strip_prefix("dep:"))
                 .collect();
             if required.is_empty() {
+                // `any_zlib`/`any_c_zlib` are the backend selectors flate2 uses
+                // in `cfg`s; a feature list that keeps `zlib-rs` but drops
+                // `any_zlib` compiles both the pure-Rust and the miniz backends
+                // and fails with ambiguous glob imports.
                 if matches!(feature.as_str(), "any_zlib" | "any_c_zlib") {
+                    let pure_rust = base
+                        .iter()
+                        .any(|name| name == "zlib-rs" || name == "zlib_rs");
+                    if pure_rust {
+                        return true;
+                    }
                     return ["libz-sys", "cloudflare-zlib-sys", "libz-ng-sys"].iter().any(|dep| {
                         dep_names.iter().any(|name| name == dep || *name == dep.replace('-', "_"))
                     });
@@ -2352,6 +2362,38 @@ mod tests {
             &present,
         );
         assert_eq!(features, vec!["serde_derive".to_string()]);
+    }
+
+    #[test]
+    fn keeps_any_zlib_for_the_pure_rust_backend() {
+        let flate2 = meta_package(
+            "flate2",
+            &[
+                ("any_zlib", &["any_impl"]),
+                ("any_impl", &[]),
+                ("miniz_oxide", &["any_impl", "dep:miniz_oxide"]),
+                ("zlib-rs", &["any_zlib", "dep:zlib-rs"]),
+            ],
+        );
+        let deps: std::collections::HashSet<&str> = ["miniz_oxide", "zlib_rs"].into_iter().collect();
+        let features = effective_features(
+            &flate2,
+            &[
+                "any_impl".to_string(),
+                "any_zlib".to_string(),
+                "miniz_oxide".to_string(),
+                "zlib-rs".to_string(),
+            ],
+            &deps,
+        );
+        assert!(features.contains(&"any_zlib".to_string()), "{features:?}");
+        // Without a pure-Rust backend the selector still tracks the C crates.
+        let features = effective_features(
+            &flate2,
+            &["any_zlib".to_string(), "miniz_oxide".to_string()],
+            &deps,
+        );
+        assert!(!features.contains(&"any_zlib".to_string()), "{features:?}");
     }
 
     #[test]
