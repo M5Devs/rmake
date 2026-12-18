@@ -1320,7 +1320,7 @@ fn tree_features(
             }
         }
     }
-    resolve_feature_graph(&mut unified, package_by_id, closure);
+    resolve_feature_graph(&mut unified, package_by_id, closure, node_by_id);
     unified
         .into_iter()
         .map(|(id, features)| (id, features.into_iter().collect()))
@@ -1337,6 +1337,7 @@ fn resolve_feature_graph(
     unified: &mut std::collections::HashMap<String, std::collections::BTreeSet<String>>,
     package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
     closure: &std::collections::HashSet<String>,
+    node_by_id: &std::collections::HashMap<&str, &MetaNode>,
 ) {
     let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for id in closure {
@@ -1364,7 +1365,21 @@ fn resolve_feature_graph(
                         continue;
                     };
                     let dependency = dependency.trim_end_matches('?');
-                    let Some(dependency_id) = resolve_dependency(&by_name, dependency) else {
+                    // The node's own edges name the exact package version this
+                    // feature refers to; a name lookup picks the wrong one when
+                    // two versions of the dependency are in the graph.
+                    let by_edge = node_by_id.get(id.as_str()).and_then(|node| {
+                        node.deps
+                            .iter()
+                            .find(|dep| {
+                                dep.name.replace('-', "_") == dependency.replace('-', "_")
+                            })
+                            .map(|dep| dep.pkg.as_str())
+                            .filter(|pkg| closure.contains(*pkg))
+                    });
+                    let Some(dependency_id) =
+                        by_edge.or_else(|| resolve_dependency(&by_name, dependency))
+                    else {
                         continue;
                     };
                     if let Some(entry) = unified.get_mut(dependency_id) {
@@ -1451,7 +1466,7 @@ fn unify_features(
         }
         unified.insert(id.clone(), features);
     }
-    resolve_feature_graph(&mut unified, package_by_id, closure);
+    resolve_feature_graph(&mut unified, package_by_id, closure, node_by_id);
     unified
         .into_iter()
         .map(|(id, features)| (id, features.into_iter().collect()))
@@ -2372,7 +2387,12 @@ mod tests {
             ["std".to_string()].into_iter().collect(),
         );
         unified.insert(serde_core.id.clone(), Default::default());
-        resolve_feature_graph(&mut unified, &package_by_id, &closure);
+        resolve_feature_graph(
+            &mut unified,
+            &package_by_id,
+            &closure,
+            &std::collections::HashMap::new(),
+        );
         let core = unified.get(&serde_core.id).unwrap();
         assert!(core.contains("std"));
         assert!(!core.contains("alloc"));
