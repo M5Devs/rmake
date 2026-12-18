@@ -967,6 +967,15 @@ struct CargoTree {
     features: std::collections::HashMap<String, Vec<String>>,
 }
 
+impl CargoTree {
+    /// Whether the tree mentions this package under any version.
+    fn mentions(&self, name: &str) -> bool {
+        self.active
+            .iter()
+            .any(|entry| entry.split(' ').next() == Some(name))
+    }
+}
+
 fn run_cargo_tree(dir: &Path, target: Option<&str>) -> Option<CargoTree> {
     let mut command = std::process::Command::new("cargo");
     // Deduplicated output keeps every `feature "x"` line (each pair prints at
@@ -1183,6 +1192,12 @@ fn admit(
         .active
         .contains(&format!("{} {}", dep.name, dep.version))
     {
+        return Admission::Tree;
+    }
+    // A name the tree never prints at all is an omission, not a decision: it
+    // drops target-specific dependencies (`cc`'s `jobserver`, `pest`'s whole
+    // subtree) that the metadata graph still activates.
+    if !tree.mentions(&dep.name) {
         return Admission::Tree;
     }
     let hyphen = dep.name.as_str();
