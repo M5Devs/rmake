@@ -1002,7 +1002,7 @@ pub fn generate(
         let extern_flags = extern_flags(&executable.name, &rust_deps, &dep_outputs, &aliases, &crate_names);
         let use_rsp = should_use_response_file(&extern_flags);
         let mut lib_path_flag = lib_path_flags(&rust_deps, &dep_outputs);
-        if target.is_some() && !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
+        if !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
             lib_path_flag.push_str(" -L host");
         }
         let features = feature_flags(rmakefile, &executable.name);
@@ -1092,7 +1092,7 @@ pub fn generate(
         let extern_flags = extern_flags(&test.name, &rust_deps, &dep_outputs, &aliases, &crate_names);
         let use_rsp = should_use_response_file(&extern_flags);
         let mut lib_path_flag = lib_path_flags(&rust_deps, &dep_outputs);
-        if target.is_some() && !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
+        if !host_set.is_empty() && !lib_path_flag.split_whitespace().any(|flag| flag == "host") {
             lib_path_flag.push_str(" -L host");
         }
         let features = feature_flags(rmakefile, &test.name);

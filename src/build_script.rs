@@ -342,24 +342,27 @@ fn compile_host_library(
     }
     let signature = flags.join(" ");
 
+    // Dependency rlibs carry the crate hash of their own dependencies, so a
+    // rebuilt dependency makes this artifact stale even when its own flags and
+    // sources are untouched.
+    let artifact_mtime = fs::metadata(root.join(&artifact))
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    let older_than_artifact = |path: &str| {
+        fs::metadata(root.join(path))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .zip(artifact_mtime)
+            .map(|(input, artifact)| input <= artifact)
+            .unwrap_or(false)
+    };
     let up_to_date = root.join(&artifact).is_file()
         && fs::read_to_string(&stamp_path).ok().as_deref() == Some(signature.as_str())
         && library
             .sources
             .iter()
-            .all(|source| {
-                let source = root.join(source);
-                fs::metadata(&source)
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-                    .zip(
-                        fs::metadata(root.join(&artifact))
-                            .and_then(|metadata| metadata.modified())
-                            .ok(),
-                    )
-                    .map(|(source, artifact)| source <= artifact)
-                    .unwrap_or(false)
-            });
+            .all(|source| older_than_artifact(source))
+        && externs.values().all(|dep| older_than_artifact(dep));
     if up_to_date {
         return Ok(artifact);
     }
