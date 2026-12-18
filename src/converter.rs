@@ -1119,6 +1119,8 @@ struct MetaDep {
     name: String,
     pkg: String,
     kinds: Vec<Option<String>>,
+    /// Set when the dependency is declared for every platform.
+    unconditional: bool,
 }
 
 /// One entry of `packages[].dependencies`: the features a package *requests*
@@ -1180,11 +1182,17 @@ fn admit(
     package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
     parent: Option<&MetaPackage>,
     parent_features: &[String],
-    dep_id: &str,
+    dep: &MetaDep,
 ) -> Admission {
     let Some(tree) = tree else {
         return Admission::Tree;
     };
+    // A dependency declared without a platform guard is compiled wherever its
+    // parent is, so the tree's silence about it means nothing.
+    if dep.unconditional {
+        return Admission::Tree;
+    }
+    let dep_id = dep.pkg.as_str();
     let Some(dep) = package_by_id.get(dep_id) else {
         return Admission::Tree;
     };
@@ -1668,7 +1676,7 @@ impl MetadataGraph {
                         &package_by_id,
                         package_by_id.get(id.as_str()).copied(),
                         &node.features,
-                        &dep.pkg,
+                        dep,
                     ) {
                         Admission::Rejected => continue,
                         Admission::Feature => {
@@ -2219,10 +2227,22 @@ fn parse_node(value: &crate::json::Value) -> Option<MetaNode> {
                             .collect()
                     })
                     .unwrap_or_else(|| vec![None]);
+                let unconditional = dep
+                    .get("dep_kinds")
+                    .and_then(crate::json::Value::as_array)
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry
+                                .get("target")
+                                .and_then(crate::json::Value::as_str)
+                                .is_none()
+                        })
+                    });
                 Some(MetaDep {
                     name: dep.get("name")?.as_str()?.to_string(),
                     pkg: dep.get("pkg")?.as_str()?.to_string(),
                     kinds,
+                    unconditional,
                 })
             })
             .collect(),
