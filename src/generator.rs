@@ -749,8 +749,10 @@ pub fn generate(
                 extern_flags(&library.name, &rust_deps, extern_outputs, &aliases, &crate_names);
             let use_rsp = should_use_response_file(&extern_flags);
             let mut lib_path_flag = lib_path_flags(&rust_deps, extern_outputs);
-            if target.is_some()
-                && !host_set.is_empty()
+            // Proc-macros and build dependencies of a dependency live in
+            // `host/` even for native builds, and rustc resolves those
+            // transitive crates by searching `-L` dirs, not from `--extern`.
+            if !host_set.is_empty()
                 && !lib_path_flag
                     .split_whitespace()
                     .any(|flag| flag == "host")
