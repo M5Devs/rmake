@@ -1976,6 +1976,37 @@ impl MetadataGraph {
                         "target_build_dependencies({target_id} PRIVATE {})\n",
                         dep_targets.join(" ")
                     ));
+                    // Build dependencies get renamed too (`rustversion-compat =
+                    // { package = "rustversion" }`), and the build script refers
+                    // to the alias, not to the crate name.
+                    let build_edges: Vec<&MetaDep> = node_by_id
+                        .get(package.id.as_str())
+                        .map(|node| {
+                            node.deps
+                                .iter()
+                                .filter(|dep| {
+                                    dep.kinds.iter().any(|kind| kind.as_deref() == Some("build"))
+                                        && deps.contains(&dep.pkg)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for dep in build_edges {
+                        let Some(dep_target) = self.target_ids.get(&dep.pkg) else {
+                            continue;
+                        };
+                        let dep_crate = self
+                            .crate_names
+                            .get(&dep.pkg)
+                            .cloned()
+                            .unwrap_or_else(|| dep.name.clone());
+                        if dep.name != dep_crate {
+                            output.push_str(&format!(
+                                "target_extern_alias({target_id} {} {dep_target})\n",
+                                dep.name
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -2919,6 +2950,45 @@ local = { path = "../local" }
         assert!(output.contains("add_rust_library(alpha SOURCES"));
         assert!(output.contains("add_rust_library(beta SOURCES"));
         assert!(output.contains("add_rust_executable(gamma SOURCES"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emits_extern_alias_for_renamed_build_dependencies() {
+        if std::process::Command::new("cargo")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = temp_project("renamed-build-dep");
+        fs::create_dir_all(dir.join("rv/src")).unwrap();
+        fs::write(
+            dir.join("rv/Cargo.toml"),
+            "[package]\nname = \"rv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("rv/src/lib.rs"), "pub fn rv() {}\n").unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             \n[build-dependencies]\nrustversion_compat = { path = \"rv\", package = \"rv\" }\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn app() {}\n").unwrap();
+        fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
+
+        let output = convert_workspace_dir(&dir, None).unwrap();
+        assert!(
+            output.contains("target_build_dependencies(app PRIVATE rv)"),
+            "{output}"
+        );
+        assert!(
+            output.contains("target_extern_alias(app rustversion_compat rv)"),
+            "{output}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
