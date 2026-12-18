@@ -2319,7 +2319,9 @@ fn render_package_env(target: &str, package: &MetaPackage) -> String {
     ];
     let mut output = String::new();
     for (name, value) in values {
-        if value.is_empty() {
+        // Cargo always exports these, and build scripts `unwrap()` them, so an
+        // empty value still has to be present (`CARGO_PKG_VERSION_PRE`).
+        if value.is_empty() && !name.starts_with("CARGO_PKG_") {
             continue;
         }
         output.push_str(&format!(

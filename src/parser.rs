@@ -1427,11 +1427,13 @@ fn parse_fetch_local(args: &str, lineno: usize) -> Result<FetchLocal> {
 fn split_quoted(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
+    let mut started = false;
     let mut quote = None;
     let mut escaped = false;
     for ch in text.chars() {
         if escaped {
             current.push(ch);
+            started = true;
             escaped = false;
             continue;
         }
@@ -1439,16 +1441,23 @@ fn split_quoted(text: &str) -> Vec<String> {
             Some(active) if ch == active => quote = None,
             Some(_) if ch == '\\' => escaped = true,
             Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                started = true;
+            }
             None if ch.is_whitespace() => {
-                if !current.is_empty() {
+                if started {
                     tokens.push(std::mem::take(&mut current));
+                    started = false;
                 }
             }
-            None => current.push(ch),
+            None => {
+                current.push(ch);
+                started = true;
+            }
         }
     }
-    if !current.is_empty() {
+    if started {
         tokens.push(current);
     }
     tokens
@@ -2072,6 +2081,20 @@ pub fn validate_references(makefile: &RMakefile, extra_targets: &[&str]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_empty_quoted_env_values() {
+        // Cargo exports `CARGO_PKG_VERSION_PRE` even when it is empty, and
+        // build scripts `unwrap()` it, so `""` must survive parsing.
+        let content = "\
+project(demo EDITION 2021)
+target_env(demo CARGO_PKG_VERSION_PRE \"\")
+";
+        let makefile = parse(content).unwrap();
+        assert_eq!(makefile.target_envs.len(), 1);
+        assert_eq!(makefile.target_envs[0].name, "CARGO_PKG_VERSION_PRE");
+        assert_eq!(makefile.target_envs[0].value, "");
+    }
 
     #[test]
     fn parse_hello_makefile() {
