@@ -1158,6 +1158,9 @@ struct MetadataGraph {
     unified_features: std::collections::HashMap<String, Vec<String>>,
     /// `[build-dependencies]` of each package id, as package ids.
     build_deps: std::collections::HashMap<String, Vec<String>>,
+    /// `rustflags` from the project's `.cargo/config.toml`, applied to every
+    /// rustc invocation (`web_sys_unstable_apis` is a `--cfg`, not a feature).
+    cargo_rustflags: Vec<String>,
 }
 
 /// How a dependency entered the conversion closure.
@@ -1255,22 +1258,29 @@ fn effective_features(
                 .iter()
                 .filter_map(|value| value.strip_prefix("dep:"))
                 .collect();
-            if required.is_empty() {
-                // `any_zlib`/`any_c_zlib` are the backend selectors flate2 uses
-                // in `cfg`s; a feature list that keeps `zlib-rs` but drops
-                // `any_zlib` compiles both the pure-Rust and the miniz backends
-                // and fails with ambiguous glob imports.
-                if matches!(feature.as_str(), "any_zlib" | "any_c_zlib") {
-                    let pure_rust = base
-                        .iter()
-                        .any(|name| name == "zlib-rs" || name == "zlib_rs");
-                    if pure_rust {
-                        return true;
-                    }
-                    return ["libz-sys", "cloudflare-zlib-sys", "libz-ng-sys"].iter().any(|dep| {
-                        dep_names.iter().any(|name| name == dep || *name == dep.replace('-', "_"))
-                    });
+            // `any_zlib`/`any_c_zlib` are the backend selectors flate2 uses in
+            // `cfg`s; a feature list that keeps `zlib-rs` but drops `any_zlib`
+            // compiles both the pure-Rust and the miniz backends and fails with
+            // ambiguous glob imports.
+            if matches!(feature.as_str(), "any_zlib" | "any_c_zlib") {
+                let pure_rust = base
+                    .iter()
+                    .any(|name| name == "zlib-rs" || name == "zlib_rs");
+                if pure_rust {
+                    return true;
                 }
+                return ["libz-sys", "cloudflare-zlib-sys", "libz-ng-sys"].iter().any(|dep| {
+                    dep_names.iter().any(|name| name == dep || *name == dep.replace('-', "_"))
+                });
+            }
+            // A feature that also enables another feature is real even when its
+            // optional dependencies belong to another platform: `arboard`'s
+            // `image-data` turns on `image`, and only its `objc2-*` half is
+            // macOS-only.
+            let enables_feature = values
+                .iter()
+                .any(|value| !value.starts_with("dep:") && !value.contains('/'));
+            if enables_feature || required.is_empty() {
                 return true;
             }
             required.iter().any(|dep| {
@@ -1794,6 +1804,7 @@ impl MetadataGraph {
             build_scripts,
             unified_features,
             build_deps,
+            cargo_rustflags: cargo_config_rustflags(dir),
         })
     }
 
@@ -1963,9 +1974,16 @@ impl MetadataGraph {
             package.edition
         ));
         output.push_str(&render_package_env(target_id, package));
+        let mut options: Vec<&str> = Vec::new();
         if package.source.is_some() {
+            options.push("--cap-lints");
+            options.push("allow");
+        }
+        options.extend(self.cargo_rustflags.iter().map(String::as_str));
+        if !options.is_empty() {
             output.push_str(&format!(
-                "target_compile_options({target_id} PRIVATE --cap-lints allow)\n"
+                "target_compile_options({target_id} PRIVATE {})\n",
+                options.join(" ")
             ));
         }
         let mut own_links: Vec<&str> = self_lib.into_iter().collect();
@@ -2308,6 +2326,85 @@ fn quote_arg(value: &str) -> String {
         "\"{}\"",
         value.replace('\\', "\\\\").replace('"', "\\\"")
     )
+}
+
+/// `rustflags` a project sets in `.cargo/config.toml`.
+///
+/// Ruffle needs `--cfg=web_sys_unstable_apis` from `[target.'cfg(all())']` for
+/// its WebCodecs bindings; Cargo reads the file, and so must the converter.
+fn cargo_config_rustflags(dir: &Path) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::new();
+    let mut current = Some(dir);
+    while let Some(directory) = current {
+        let config = directory.join(".cargo").join("config.toml");
+        let legacy = directory.join(".cargo").join("config");
+        let path = if config.is_file() {
+            Some(config)
+        } else if legacy.is_file() {
+            Some(legacy)
+        } else {
+            None
+        };
+        if let Some(path) = path {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(value) = crate::toml::from_str(&content) {
+                    collect_rustflags(&value, &mut flags);
+                }
+            }
+            break;
+        }
+        current = directory.parent();
+    }
+    flags.dedup();
+    flags
+}
+
+fn collect_rustflags(config: &crate::toml::Value, flags: &mut Vec<String>) {
+    let mut push = |value: &crate::toml::Value| match value {
+        crate::toml::Value::String(text) => {
+            flags.extend(text.split_whitespace().map(str::to_string));
+        }
+        crate::toml::Value::Array(items) => {
+            flags.extend(
+                items
+                    .iter()
+                    .filter_map(crate::toml::Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+        _ => {}
+    };
+    if let Some(build) = config.get("build") {
+        if let Some(rustflags) = build.get("rustflags") {
+            push(rustflags);
+        }
+    }
+    if let Some(targets) = config.get("target") {
+        if let Some(table) = targets.as_table() {
+            for (name, entry) in table {
+                // `cfg(all())` and the host triple both apply everywhere here.
+                if name.starts_with("cfg(") || name == &host_triple_or_default() {
+                    if let Some(rustflags) = entry.get("rustflags") {
+                        push(rustflags);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn host_triple_or_default() -> String {
+    let output = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .ok();
+    output
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("host: ").map(str::to_string))
+        })
+        .unwrap_or_default()
 }
 
 fn render_package_env(target: &str, package: &MetaPackage) -> String {

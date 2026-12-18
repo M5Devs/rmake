@@ -417,6 +417,73 @@ fn compile_host_library(
     Ok(artifact)
 }
 
+/// Build-script targets in dependency order.
+///
+/// A `links` crate publishes metadata its dependents need (`openssl_sys` tells
+/// `openssl` which API level to target), so its script must run first; the
+/// RMakefile itself is not ordered.
+fn build_script_order(rmakefile: &RMakefile) -> Vec<String> {
+    let scripts: std::collections::HashSet<&str> = rmakefile
+        .build_scripts
+        .iter()
+        .map(|script| script.target.as_str())
+        .collect();
+    let aliases: HashMap<(&str, &str), &str> = rmakefile
+        .extern_aliases
+        .iter()
+        .map(|alias| {
+            (
+                (alias.target.as_str(), alias.alias.as_str()),
+                alias.dependency.as_str(),
+            )
+        })
+        .collect();
+    let mut prerequisites: HashMap<&str, Vec<&str>> = HashMap::new();
+    for link in &rmakefile.links {
+        if !scripts.contains(link.target.as_str()) {
+            continue;
+        }
+        let entry = prerequisites.entry(link.target.as_str()).or_default();
+        for dependency in &link.dependencies {
+            let resolved = aliases
+                .get(&(link.target.as_str(), dependency.as_str()))
+                .copied()
+                .unwrap_or(dependency.as_str());
+            if scripts.contains(resolved) && resolved != link.target {
+                entry.push(resolved);
+            }
+        }
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut done: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    while order.len() < rmakefile.build_scripts.len() {
+        let mut progressed = false;
+        for script in &rmakefile.build_scripts {
+            if done.contains(script.target.as_str()) {
+                continue;
+            }
+            let ready = prerequisites
+                .get(script.target.as_str())
+                .is_none_or(|deps| deps.iter().all(|dep| done.contains(dep)));
+            if ready {
+                done.insert(script.target.as_str());
+                order.push(script.target.clone());
+                progressed = true;
+            }
+        }
+        if !progressed {
+            // Cyclic links metadata: keep declaration order for the rest.
+            for script in &rmakefile.build_scripts {
+                if !done.contains(script.target.as_str()) {
+                    done.insert(script.target.as_str());
+                    order.push(script.target.clone());
+                }
+            }
+        }
+    }
+    order
+}
+
 /// Compile and execute every declared build script in the current directory.
 pub fn execute_all(rmakefile: &mut RMakefile, release: bool, target: Option<&str>) -> Result<()> {
     let root = std::env::current_dir()?;
@@ -450,7 +517,13 @@ pub fn execute_all_in(
         .collect();
     let host_targets = host_targets(rmakefile);
     let mut host_artifacts: HashMap<String, String> = HashMap::new();
-    for script in &rmakefile.build_scripts {
+    let order = build_script_order(rmakefile);
+    for name in &order {
+        let script = rmakefile
+            .build_scripts
+            .iter()
+            .find(|script| &script.target == name)
+            .expect("order only names declared build scripts");
         let declared: Vec<String> = rmakefile
             .build_dependencies
             .iter()
@@ -699,16 +772,32 @@ fn dependency_metadata_envs(
     for link in &rmakefile.target_links {
         links_by_target.insert(link.target.as_str(), link.links.as_str());
     }
+    // `target_link_crates` names a dependency by the alias it is imported
+    // under (`ffi` for `openssl_sys`), while `links` names are keyed by target.
+    let aliases: HashMap<(&str, &str), &str> = rmakefile
+        .extern_aliases
+        .iter()
+        .map(|alias| {
+            (
+                (alias.target.as_str(), alias.alias.as_str()),
+                alias.dependency.as_str(),
+            )
+        })
+        .collect();
     let mut envs = Vec::new();
     for link in &rmakefile.links {
         if link.target != target {
             continue;
         }
         for dependency in &link.dependencies {
-            let Some(links) = links_by_target.get(dependency.as_str()) else {
+            let resolved = aliases
+                .get(&(link.target.as_str(), dependency.as_str()))
+                .copied()
+                .unwrap_or(dependency.as_str());
+            let Some(links) = links_by_target.get(resolved) else {
                 continue;
             };
-            let Some(output) = outputs.iter().find(|output| &output.target == dependency) else {
+            let Some(output) = outputs.iter().find(|output| output.target == resolved) else {
                 continue;
             };
             for (key, value) in &output.metadata {
