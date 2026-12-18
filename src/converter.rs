@@ -972,8 +972,14 @@ fn run_cargo_tree(dir: &Path, target: Option<&str>) -> Option<CargoTree> {
     // Deduplicated output keeps every `feature "x"` line (each pair prints at
     // least once) while avoiding the exponential blow-up `--no-dedupe` causes
     // on large workspaces.
+    // `--workspace` is required: a manifest that narrows `default-members`
+    // makes plain `cargo tree` print only those members' subtrees, so a package
+    // reachable solely from another member is absent from `active` and gets
+    // rejected below. Ruffle (default-members = ["desktop"]) lost `rayon-core`
+    // that way and every dependent of `rayon` failed to compile.
     command.args([
         "tree",
+        "--workspace",
         "-e",
         "normal,build,features",
         "--prefix",
@@ -2871,6 +2877,79 @@ local = { path = "../local" }
         assert!(output.contains("add_rust_library(alpha SOURCES"));
         assert!(output.contains("add_rust_library(beta SOURCES"));
         assert!(output.contains("add_rust_executable(gamma SOURCES"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_covers_members_outside_default_members() {
+        if std::process::Command::new("cargo")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = temp_project("default-members-tree");
+        // `vendor` is excluded from the workspace: a path dependency living
+        // under the workspace root becomes a member, and members are roots that
+        // skip the admission check, which would hide the bug.
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\", \"tool\"]\n\
+             default-members = [\"app\"]\nexclude = [\"vendor\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("app/src")).unwrap();
+        fs::write(
+            dir.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("app/src/main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(dir.join("tool/src")).unwrap();
+        fs::write(
+            dir.join("tool/Cargo.toml"),
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             \n[dependencies]\nextra = { path = \"../vendor/extra\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tool/src/lib.rs"),
+            "pub fn tool() -> u32 { extra::extra() }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("vendor/extra/src")).unwrap();
+        fs::write(
+            dir.join("vendor/extra/Cargo.toml"),
+            "[package]\nname = \"extra\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             \n[dependencies]\ndeep = { path = \"../deep\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/extra/src/lib.rs"),
+            "pub fn extra() -> u32 { deep::deep() }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("vendor/deep/src")).unwrap();
+        fs::write(
+            dir.join("vendor/deep/Cargo.toml"),
+            "[package]\nname = \"deep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("vendor/deep/src/lib.rs"), "pub fn deep() -> u32 { 3 }\n").unwrap();
+
+        let output = convert_workspace_dir(&dir, None).unwrap();
+        assert!(output.contains("add_rust_library(tool SOURCES"), "{output}");
+        assert!(output.contains("add_rust_library(extra SOURCES"), "{output}");
+        assert!(output.contains("add_rust_library(deep SOURCES"), "{output}");
+        assert!(
+            output.contains("target_link_crates(tool PRIVATE extra)"),
+            "{output}"
+        );
+        assert!(
+            output.contains("target_link_crates(extra PRIVATE deep)"),
+            "{output}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
