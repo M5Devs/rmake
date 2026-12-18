@@ -38,6 +38,9 @@ pub struct BuildScriptOutput {
     pub generated_files: Vec<String>,
     /// Messages from `cargo:warning=...`.
     pub warnings: Vec<String>,
+    /// Values from `cargo:KEY=VALUE`, exported to dependents of a `links`
+    /// crate as `DEP_<LINKS>_<KEY>`.
+    pub metadata: Vec<(String, String)>,
 }
 
 /// rustc's `--cfg` argument for a `cargo:rustc-cfg` value.
@@ -197,8 +200,19 @@ fn compile_build_dependency(
                 name,
                 default_edition(rmakefile),
             ));
+            let dep_envs = dependency_metadata_envs(rmakefile, name, outputs);
             let output = run_one(
-                script, root, release, host, host, &features, &envs, links, &externs, edition,
+                script,
+                root,
+                release,
+                host,
+                host,
+                &features,
+                &envs,
+                &dep_envs,
+                links,
+                &externs,
+                edition,
             )?;
             outputs.push(output);
         }
@@ -475,6 +489,7 @@ pub fn execute_all_in(
         } else {
             target_triple.as_str()
         };
+        let dep_envs = dependency_metadata_envs(rmakefile, &script.target, &outputs);
         outputs.push(run_one(
             script,
             root,
@@ -483,6 +498,7 @@ pub fn execute_all_in(
             &host,
             &features,
             &envs,
+            &dep_envs,
             links,
             &build_deps,
             Some(crate::generator::target_edition(
@@ -515,6 +531,7 @@ fn run_one(
     host_triple: &str,
     features: &[String],
     package_envs: &[(String, String)],
+    dep_envs: &[(String, String)],
     links: Option<&str>,
     build_deps: &HashMap<String, String>,
     edition: Option<&str>,
@@ -549,12 +566,14 @@ fn run_one(
     let state_path = out_dir.join(STATE_FILE);
 
     let previous = read_state(&state_path);
+    let mut stamped_envs = package_envs.to_vec();
+    stamped_envs.extend(dep_envs.iter().cloned());
     let stamp = build_script_stamp(
         &source,
         target_triple,
         release,
         features,
-        package_envs,
+        &stamped_envs,
         previous.as_ref(),
     );
     if let Some(previous) = previous {
@@ -597,6 +616,7 @@ fn run_one(
         &script.target,
         features,
         package_envs,
+        dep_envs,
         links,
     )?;
 
@@ -662,6 +682,55 @@ fn target_envs(rmakefile: &RMakefile, target: &str) -> Vec<(String, String)> {
         .iter()
         .filter(|env| env.target == target)
         .map(|env| (env.name.clone(), env.value.clone()))
+        .collect()
+}
+
+/// `DEP_<LINKS>_<KEY>` environment variables for a target's build script.
+///
+/// Cargo exports the metadata a `links` dependency's build script printed as
+/// `cargo:KEY=VALUE`, which is how `openssl` learns which API level it talks
+/// to (`DEP_OPENSSL_VERSION_NUMBER`).
+fn dependency_metadata_envs(
+    rmakefile: &RMakefile,
+    target: &str,
+    outputs: &[BuildScriptOutput],
+) -> Vec<(String, String)> {
+    let mut links_by_target: HashMap<&str, &str> = HashMap::new();
+    for link in &rmakefile.target_links {
+        links_by_target.insert(link.target.as_str(), link.links.as_str());
+    }
+    let mut envs = Vec::new();
+    for link in &rmakefile.links {
+        if link.target != target {
+            continue;
+        }
+        for dependency in &link.dependencies {
+            let Some(links) = links_by_target.get(dependency.as_str()) else {
+                continue;
+            };
+            let Some(output) = outputs.iter().find(|output| &output.target == dependency) else {
+                continue;
+            };
+            for (key, value) in &output.metadata {
+                envs.push((
+                    format!("DEP_{}_{}", env_fragment(links), env_fragment(key)),
+                    value.clone(),
+                ));
+            }
+        }
+    }
+    envs.sort();
+    envs.dedup();
+    envs
+}
+
+fn env_fragment(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| match ch {
+            '-' | '.' | ' ' => '_',
+            other => other.to_ascii_uppercase(),
+        })
         .collect()
 }
 
@@ -856,6 +925,11 @@ fn read_state(path: &Path) -> Option<BuildScriptState> {
             "rerun" => output.rerun_if_changed.push(unescape(parts.next()?)),
             "generated" => output.generated_files.push(unescape(parts.next()?)),
             "warning" => output.warnings.push(unescape(parts.next()?)),
+            "metadata" => {
+                let name = unescape(parts.next()?);
+                let value = unescape(parts.next()?);
+                output.metadata.push((name, value));
+            }
             _ => {}
         }
     }
@@ -894,6 +968,13 @@ fn write_state(path: &Path, state: &BuildScriptState) -> Result<()> {
     }
     for value in &state.output.warnings {
         push_state_field(&mut content, "warning", value);
+    }
+    for (name, value) in &state.output.metadata {
+        content.push_str("metadata\t");
+        content.push_str(&escape(name));
+        content.push('\t');
+        content.push_str(&escape(value));
+        content.push('\n');
     }
     fs::write(path, content)?;
     Ok(())
@@ -1005,6 +1086,7 @@ fn run_build_script(
     target_name: &str,
     features: &[String],
     package_envs: &[(String, String)],
+    dep_envs: &[(String, String)],
     links: Option<&str>,
 ) -> Result<std::process::Output> {
     let mut command = Command::new(binary);
@@ -1025,6 +1107,9 @@ fn run_build_script(
         command.env("CARGO_MANIFEST_LINKS", links);
     }
     for (name, value) in target_cfg_env(target_triple) {
+        command.env(name, value);
+    }
+    for (name, value) in dep_envs {
         command.env(name, value);
     }
     for (name, value) in package_envs {
@@ -1109,6 +1194,11 @@ fn parse_cargo_directive(
             push_unique(&mut output.rerun_if_changed, path.display().to_string());
         }
         "rerun-if-env-changed" => {}
+        "rustc-flags" | "rustc-check-cfg" | "rustc-cdylib-link-arg" | "metadata" => {}
+        key if key.starts_with("rustc-link-arg-") => {}
+        _ if !value.is_empty() => output
+            .metadata
+            .push((key.to_string(), value.to_string())),
         _ => {}
     }
     Ok(())
@@ -1232,6 +1322,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn records_links_metadata_for_dependents() {
+        let mut output = BuildScriptOutput::default();
+        let manifest = Path::new("/tmp/project");
+        parse_cargo_directive("cargo:version_number=0x30200000", manifest, &mut output).unwrap();
+        parse_cargo_directive("cargo:rustc-check-cfg=cfg(ossl300)", manifest, &mut output).unwrap();
+        parse_cargo_directive("cargo:rerun-if-env-changed=OPENSSL_DIR", manifest, &mut output)
+            .unwrap();
+        assert_eq!(
+            output.metadata,
+            vec![("version_number".to_string(), "0x30200000".to_string())]
+        );
+        assert_eq!(env_fragment("version_number"), "VERSION_NUMBER");
+        assert_eq!(env_fragment("openssl-src.ver"), "OPENSSL_SRC_VER");
     }
 
     #[test]

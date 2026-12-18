@@ -2529,6 +2529,7 @@ mod tests {
             rerun_if_changed: vec!["build.rs".into()],
             generated_files: vec!["/tmp/out/generated.rs".into()],
             warnings: vec![],
+            metadata: vec![],
         }];
         let ninja = generate(&makefile, false, None, None).unwrap();
         assert!(ninja.contains("--cfg has_generated"));
