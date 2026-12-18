@@ -218,7 +218,7 @@ fn extern_name(rmakefile: &RMakefile, dependent: &str, dependency: &str) -> Stri
         .extern_aliases
         .iter()
         .find(|alias| alias.target == dependent && alias.dependency == dependency)
-        .map(|alias| alias.alias.clone())
+        .map(|alias| alias.alias.replace('-', "_"))
         .unwrap_or_else(|| crate::generator::internal_crate_name(rmakefile, dependency))
 }
 
@@ -1568,6 +1568,79 @@ mod tests {
 
         execute_all_in(&mut makefile, &dir, false, None).unwrap();
         assert_eq!(makefile.build_script_outputs[0].cfgs, vec!["tool_ok"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_hyphenated_extern_names() {
+        let mut makefile = RMakefile::default();
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "my-sub-lib".to_string(),
+            sources: vec!["src/my-sub-lib.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        assert_eq!(extern_name(&makefile, "tool", "my-sub-lib"), "my_sub_lib");
+        // rustc only finds `lib<ident>.rlib` on a search path, so the artifact
+        // name must be hyphen-free too.
+        assert_eq!(
+            crate::generator::host_library_output(&makefile.libraries[0]),
+            "host/libmy_sub_lib.rlib"
+        );
+        makefile.extern_aliases.push(crate::parser::ExternAlias {
+            target: "tool".to_string(),
+            alias: "my-alias".to_string(),
+            dependency: "my-sub-lib".to_string(),
+        });
+        assert_eq!(extern_name(&makefile, "tool", "my-sub-lib"), "my_alias");
+    }
+
+    #[test]
+    fn links_hyphenated_host_dependency() {
+        let dir = temp_dir("hyphenated-host-dep");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/my-sub-lib.rs"), "pub fn sub() -> u32 { 7 }\n").unwrap();
+        fs::write(
+            dir.join("src/tool.rs"),
+            "pub fn tool() -> u32 { my_sub_lib::sub() }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n\
+             assert_eq!(tool::tool(), 7);\n\
+             println!(\"cargo:rustc-cfg=tool_ok\");\n\
+             }\n",
+        )
+        .unwrap();
+        let mut makefile = RMakefile::default();
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "my-sub-lib".to_string(),
+            sources: vec!["src/my-sub-lib.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.libraries.push(crate::parser::RustLibrary {
+            name: "tool".to_string(),
+            sources: vec!["src/tool.rs".to_string()],
+            crate_type: "rlib".to_string(),
+        });
+        makefile.links.push(crate::parser::LinkCrates {
+            target: "tool".to_string(),
+            dependencies: vec!["my-sub-lib".to_string()],
+        });
+        makefile.build_scripts.push(BuildScript {
+            target: "demo".to_string(),
+            source: "build.rs".to_string(),
+        });
+        makefile
+            .build_dependencies
+            .push(crate::parser::BuildDependencies {
+                target: "demo".to_string(),
+                dependencies: vec!["tool".to_string()],
+            });
+
+        execute_all_in(&mut makefile, &dir, false, None).unwrap();
+        assert_eq!(makefile.build_script_outputs[0].cfgs, vec!["tool_ok"]);
+        assert!(dir.join("host/libmy_sub_lib.rlib").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 

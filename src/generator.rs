@@ -1254,10 +1254,11 @@ fn target_infos(rmakefile: &RMakefile) -> Vec<crate::scheduler::TargetInfo> {
 
 /// Metadata output for an rlib target.
 pub(crate) fn metadata_output(library: &crate::parser::RustLibrary, host: bool) -> String {
+    let stem = artifact_stem(library);
     if host {
-        format!("host/lib{}.rmeta", library.name)
+        format!("host/lib{stem}.rmeta")
     } else {
-        format!("lib{}.rmeta", library.name)
+        format!("lib{stem}.rmeta")
     }
 }
 
@@ -1371,16 +1372,17 @@ fn incremental_flag(
 /// targets produce `<name>.wasm` on WebAssembly targets and `lib<name>.so`
 /// otherwise.
 fn library_output(library: &crate::parser::RustLibrary, target: Option<&str>) -> String {
+    let stem = artifact_stem(library);
     if library.crate_type == "cdylib" {
         if target.is_some_and(|triple| triple.starts_with("wasm32")) {
-            format!("{}.wasm", library.name)
+            format!("{stem}.wasm")
         } else {
-            format!("lib{}.so", library.name)
+            format!("lib{stem}.so")
         }
     } else if library.crate_type == "proc-macro" {
-        format!("lib{}.{}", library.name, host_proc_macro_ext())
+        format!("lib{stem}.{}", host_proc_macro_ext())
     } else {
-        format!("lib{}.rlib", library.name)
+        format!("lib{stem}.rlib")
     }
 }
 
@@ -1622,12 +1624,13 @@ pub(crate) fn host_proc_macro_ext() -> &'static str {
 
 /// Output path for a Rust library compiled for the host.
 pub(crate) fn host_library_output(library: &crate::parser::RustLibrary) -> String {
+    let stem = artifact_stem(library);
     if library.crate_type == "proc-macro" {
-        format!("host/lib{}.{}", library.name, host_proc_macro_ext())
+        format!("host/lib{stem}.{}", host_proc_macro_ext())
     } else if library.crate_type == "cdylib" {
-        format!("host/lib{}.{}", library.name, host_proc_macro_ext())
+        format!("host/lib{stem}.{}", host_proc_macro_ext())
     } else {
-        format!("host/lib{}.rlib", library.name)
+        format!("host/lib{stem}.rlib")
     }
 }
 
@@ -1762,7 +1765,8 @@ fn extern_flags(
                 .get(&(target.to_string(), dep.to_string()))
                 .map(String::as_str)
                 .or_else(|| crate_names.get(*dep).map(String::as_str))
-                .unwrap_or(dep);
+                .unwrap_or(dep)
+                .replace('-', "_");
             if let Some(path) = library_outputs.get(*dep) {
                 return format!("--extern {alias}={path}");
             }
@@ -1922,6 +1926,15 @@ fn target_crate_name<'a>(rmakefile: &'a RMakefile, target: &'a str) -> &'a str {
 /// per-target output filename.
 pub(crate) fn internal_crate_name(rmakefile: &RMakefile, name: &str) -> String {
     target_crate_name(rmakefile, name).replace('-', "_")
+}
+
+/// File stem for a target's artifact.
+///
+/// rustc only picks up `lib<ident>.rlib` from a search path, so a hyphenated
+/// target name (`my-sub-lib`) would produce an artifact its own dependents can
+/// never resolve; the stem always uses underscores.
+fn artifact_stem(library: &crate::parser::RustLibrary) -> String {
+    library.name.replace('-', "_")
 }
 
 fn feature_flags(rmakefile: &RMakefile, target: &str) -> Vec<String> {
