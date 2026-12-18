@@ -1169,7 +1169,8 @@ enum Admission {
 fn admit(
     tree: Option<&CargoTree>,
     package_by_id: &std::collections::HashMap<&str, &MetaPackage>,
-    parent: Option<&str>,
+    parent: Option<&MetaPackage>,
+    parent_features: &[String],
     dep_id: &str,
 ) -> Admission {
     let Some(tree) = tree else {
@@ -1186,14 +1187,30 @@ fn admit(
     }
     let hyphen = dep.name.as_str();
     let underscore = dep.name.replace('-', "_");
+    let names_dep = |name: &str| name == hyphen || name == underscore;
     let named_by_feature = parent.is_some_and(|parent| {
-        tree.features.get(parent).is_some_and(|features| {
-            features
-                .iter()
-                .any(|feature| feature == hyphen || *feature == underscore)
+        tree.features.get(&parent.name).is_some_and(|features| {
+            features.iter().any(|feature| names_dep(feature))
         })
     });
-    if named_by_feature {
+    // `cargo tree` keys features by package name and misses what only the
+    // workspace-wide resolution enables, so also follow the metadata graph:
+    // an active feature that spells out this dependency activates it.
+    let implied = parent.is_some_and(|parent| {
+        parent_features.iter().any(|feature| {
+            parent
+                .features
+                .iter()
+                .find(|(name, _)| name == feature)
+                .is_some_and(|(_, values)| {
+                    values.iter().any(|value| {
+                        let value = value.trim_start_matches("dep:");
+                        names_dep(value.split('/').next().unwrap_or(value))
+                    })
+                })
+        })
+    });
+    if named_by_feature || implied {
         Admission::Feature
     } else {
         Admission::Rejected
@@ -1622,7 +1639,6 @@ impl MetadataGraph {
                 continue;
             };
             let has_build_script = script_ids.contains(id.as_str());
-            let parent = package_by_id.get(id.as_str()).map(|package| package.name.as_str());
             let expand_all = unelided.contains(&id);
             for dep in &node.deps {
                 let wanted = dep.kinds.iter().any(|kind| {
@@ -1632,7 +1648,13 @@ impl MetadataGraph {
                     continue;
                 }
                 if !root_set.contains(id.as_str()) && !expand_all {
-                    match admit(tree, &package_by_id, parent, &dep.pkg) {
+                    match admit(
+                        tree,
+                        &package_by_id,
+                        package_by_id.get(id.as_str()).copied(),
+                        &node.features,
+                        &dep.pkg,
+                    ) {
                         Admission::Rejected => continue,
                         Admission::Feature => {
                             unelided.insert(dep.pkg.clone());
