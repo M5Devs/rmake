@@ -294,6 +294,19 @@ fn compile_host_library(
         "--cap-lints".into(),
         "allow".into(),
     ]);
+    // Two versions of one crate share a crate name, so without a disambiguator
+    // rustc gives them the same StableCrateId and refuses to load both.
+    flags.extend(
+        crate::generator::metadata_flag(
+            &library.name,
+            &library.crate_type,
+            Some("host-build-dep"),
+            false,
+            &features,
+        )
+        .split_whitespace()
+        .map(str::to_string),
+    );
     for feature in &features {
         flags.push("--cfg".into());
         flags.push(format!("feature=\"{feature}\""));
@@ -372,8 +385,13 @@ fn compile_host_library(
         .output()
         .map_err(|error| anyhow!("failed to execute rustc for build dependency: {error}"))?;
     if !output.status.success() {
+        let argv = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
         bail!(
-            "failed to compile build dependency '{}':\n{}",
+            "failed to compile build dependency '{}':\n{}\ncommand: {argv}",
             library.name,
             String::from_utf8_lossy(&output.stderr)
         );
@@ -960,10 +978,14 @@ fn compile_build_script(
         .map_err(|error| anyhow!("failed to execute rustc for build script: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let argv = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
         bail!(
-            "failed to compile build script '{}':\n{}",
-            source.display(),
-            stderr
+            "failed to compile build script '{}':\n{stderr}\ncommand: {argv}",
+            source.display()
         );
     }
     Ok(())
